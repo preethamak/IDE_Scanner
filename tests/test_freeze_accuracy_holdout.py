@@ -5,13 +5,46 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 from ide_scanner.artifact_input import ArtifactInputError
-from scripts.freeze_accuracy_holdout import _read_source, freeze_holdout
+from scripts.freeze_accuracy_holdout import _read_source, _retry_download, freeze_holdout
 
 
 class FreezeAccuracyHoldoutTests(unittest.TestCase):
+    def test_download_retries_transient_failure_and_preserves_request(self) -> None:
+        transient = ArtifactInputError("Remote download failed")
+        transient.__cause__ = URLError(BrokenPipeError())
+        download = Mock(side_effect=[transient, Path("downloaded.vsix")])
+        args = ("https://artifacts.example.test/package.vsix", "a" * 64, Path("."))
+        with patch("scripts.freeze_accuracy_holdout.time.sleep") as sleep:
+            self.assertEqual(_retry_download(download, *args), Path("downloaded.vsix"))
+        self.assertEqual([call.args for call in download.call_args_list], [args, args])
+        sleep.assert_called_once_with(1)
+
+    def test_download_does_not_retry_missing_or_unverified_artifacts(self) -> None:
+        missing = ArtifactInputError("Remote download failed")
+        missing.__cause__ = HTTPError("https://artifacts.example.test/package.vsix", 404, "Not Found", {}, None)
+        for failure in (missing, ArtifactInputError("SHA-256 does not match")):
+            with self.subTest(failure=failure):
+                download = Mock(side_effect=failure)
+                with patch("scripts.freeze_accuracy_holdout.time.sleep") as sleep:
+                    with self.assertRaises(ArtifactInputError):
+                        _retry_download(download)
+                download.assert_called_once_with()
+                sleep.assert_not_called()
+
+    def test_download_stops_after_three_attempts(self) -> None:
+        transient = ArtifactInputError("Remote download timed out")
+        transient.__cause__ = TimeoutError()
+        download = Mock(side_effect=transient)
+        with patch("scripts.freeze_accuracy_holdout.time.sleep") as sleep:
+            with self.assertRaises(ArtifactInputError):
+                _retry_download(download)
+        self.assertEqual(download.call_count, 3)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(1,), (3,)])
+
     def test_source_requires_frozen_timestamp_and_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "source.json"

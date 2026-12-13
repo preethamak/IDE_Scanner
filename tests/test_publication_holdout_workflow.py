@@ -47,9 +47,9 @@ def test_real_evidence_source_has_minimum_label_balance_before_acquisition() -> 
     by_identity = {(item["extension_id"], item["version"]): item for item in artifacts}
     nx = by_identity[("nrwl.angular-console", "18.95.0")]
     assert nx["sha256"] == "1a4afce34918bdc74ae3f31edaffffaa0ee074d83618f53edfd88137927340b8"
-    assert nx["artifact_mirrors"] == [
-        "https://raw.githubusercontent.com/trailofbits/vsix-zoo/main/samples/teampcp/nrwl.angular-console-18.95.0.vsix"
-    ]
+    production_gate = (Path(__file__).parents[1] / ".github" / "workflows" / "production-gate.yml").read_text(encoding="utf-8")
+    assert len(nx["artifact_mirrors"]) == 1
+    assert f'"{nx["artifact_mirrors"][0]}"' in production_gate
     glassworm = by_identity[("Iconkieftwo.icon-theme-materiall", "5.29.1")]
     assert glassworm["sha256"] == "0878f3c59755ffaf0b639c1b2f6e8fed552724a50eb2878c3ba21cf8eb4e2ab6"
     react_native = by_identity[("msjsdreact.react-native-vscode", "1.13.1")]

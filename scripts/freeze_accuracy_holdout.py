@@ -16,9 +16,12 @@ import os
 import re
 import shutil
 import sys
+import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +35,7 @@ from scripts.verify_holdout_provenance import verify_holdout_provenance  # noqa:
 SOURCE_SCHEMA = "guardrails.holdout-source.v1"
 CORPUS_SCHEMA = "1.0"
 MANIFEST_SCHEMA = "guardrails.corpus-manifest.v1"
+DOWNLOAD_RETRY_DELAYS = (1, 3)
 
 
 def freeze_holdout(
@@ -227,11 +231,12 @@ def _acquire_or_verify(
     for url in urls:
         try:
             if archive_source is None:
-                temporary = acquire_https_vsix(url, expected_sha256, destination)
+                temporary = _retry_download(acquire_https_vsix, url, expected_sha256, destination)
             else:
                 if not isinstance(archive_source, dict):
                     raise ArtifactInputError("archive_source must be an object")
-                temporary = acquire_https_archive_member(
+                temporary = _retry_download(
+                    acquire_https_archive_member,
                     url,
                     str(archive_source.get("archive_sha256") or ""),
                     str(archive_source.get("member") or ""),
@@ -247,6 +252,24 @@ def _acquire_or_verify(
         temporary.replace(target)
         return
     raise ValueError("could not acquire any exact holdout artifact source: " + " | ".join(failures))
+
+
+def _retry_download(download: Callable[..., Path], *args: Any) -> Path:
+    for delay in DOWNLOAD_RETRY_DELAYS:
+        try:
+            return download(*args)
+        except ArtifactInputError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, HTTPError):
+                transient = cause.code in {500, 502, 503, 504}
+            else:
+                if isinstance(cause, URLError):
+                    cause = cause.reason
+                transient = isinstance(cause, (ConnectionError, TimeoutError))
+            if not transient:
+                raise
+            time.sleep(delay)
+    return download(*args)
 
 
 def _artifact_mirrors(value: Any, index: int) -> list[str]:

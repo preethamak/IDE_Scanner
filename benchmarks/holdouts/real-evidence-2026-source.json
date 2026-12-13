@@ -109,7 +109,7 @@
       "label": "known_malicious",
       "artifact_url": "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/nrwl/vsextensions/angular-console/18.95.0/vspackage",
       "artifact_mirrors": [
-        "https://raw.githubusercontent.com/trailofbits/vsix-zoo/main/samples/teampcp/nrwl.angular-console-18.95.0.vsix"
+        "https://raw.githubusercontent.com/trailofbits/vsix-zoo/refs/heads/main/samples/teampcp/nrwl.angular-console-18.95.0.vsix"
       ],
       "sha256": "1a4afce34918bdc74ae3f31edaffffaa0ee074d83618f53edfd88137927340b8",
       "label_evidence": {
