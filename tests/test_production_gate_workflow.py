@@ -14,3 +14,9 @@ class ProductionGateWorkflowTests(unittest.TestCase):
         self.assertLess(workflow.index("Restore exact real-artifact calibration cache"), workflow.index("Acquire exact real-artifact calibration input"))
         self.assertIn("Existing BCAI calibration artifact has SHA-256", workflow)
         self.assertIn("Existing safe-control artifact has SHA-256", workflow)
+
+
+def test_production_gate_can_renew_the_holdout_without_a_code_change() -> None:
+    workflow = (Path(__file__).parents[1] / ".github/workflows/production-gate.yml").read_text(encoding="utf-8")
+    assert "workflow_dispatch:" in workflow
+    assert "schedule:" in workflow
