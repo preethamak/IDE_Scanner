@@ -353,8 +353,12 @@ def test_submit_result_passes_server_bound_purpose_to_callback(tmp_path: Path) -
     def callback(args):
         seen.append((args, os.environ.get("SCAN_PURPOSE")))
         return 0
-    job = {"id": "job-1", "callback_url": "https://example.invalid/callback", "scan_purpose": "public_intelligence"}
+    job = {"id": "550e8400-e29b-41d4-a716-446655440000", "callback_url": "https://example.invalid/callback", "scan_purpose": "public_intelligence"}
     with patch.dict(os.environ, {"SCAN_PURPOSE": "stale"}, clear=False), patch.object(run_scan_worker.callback_scan, "main", side_effect=callback):
         assert run_scan_worker.submit_result(job, bundle)
         assert os.environ["SCAN_PURPOSE"] == "stale"
     assert seen == [([str(bundle)], "public_intelligence")]
+    receipt = json.loads(bundle.with_suffix(".callback.json").read_text())
+    assert receipt["job_id"] == job["id"]
+    assert receipt["scan_purpose"] == "public_intelligence"
+    assert receipt["bundle_sha256"] == run_scan_worker.callback_receipt.bundle_digest(bundle)
