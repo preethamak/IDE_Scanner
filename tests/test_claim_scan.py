@@ -62,6 +62,18 @@ class ClaimScanTests(unittest.TestCase):
         self.assertIn("version=1.2.3", output)
         self.assertIn("target_platform=linux-x64", output)
 
+    def test_claim_only_writes_known_server_bound_scan_purpose(self):
+        payload = {"id": "job-1", "extension_id": "publisher.extension", "version": "1.2.3", "callback_url": "https://scanner.example/callback", "scan_purpose": "public_intelligence"}
+        with patch.dict("os.environ", self.environment, clear=True), patch.object(claim_scan.urllib.request, "urlopen", return_value=Response(200, payload)):
+            self.assertEqual(claim_scan.main(), 0)
+        self.assertIn("scan_purpose=public_intelligence", self.output.read_text())
+        self.output.unlink()
+        payload["scan_purpose"] = "public_intelligence\nevil=value"
+        with patch.dict("os.environ", self.environment, clear=True), patch.object(claim_scan.urllib.request, "urlopen", return_value=Response(200, payload)):
+            self.assertEqual(claim_scan.main(), 0)
+        self.assertNotIn("scan_purpose=", self.output.read_text())
+        self.assertNotIn("evil=", self.output.read_text())
+
     def test_claim_rejects_target_platform_output_injection(self):
         payload = {"id": "job-1", "extension_id": "publisher.extension", "version": "1.2.3",
                    "target_platform": "linux-x64\nevil=value", "callback_url": "https://scanner.example/callback"}
