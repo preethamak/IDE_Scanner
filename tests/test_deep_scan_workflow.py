@@ -9,8 +9,16 @@ def test_worker_uses_supported_scanner_module_entrypoint() -> None:
     assert '"-m"' in worker
     assert '"ide_scanner"' in worker
     assert "scanner_build" in workflow
-    assert "ref: ${{ inputs.scanner_build || github.ref }}" in workflow
-    assert "IDE_SCANNER_BUILD_SHA: ${{ inputs.scanner_build || github.sha }}" in workflow
+    assert "needs: select-build" in workflow
+    assert "EXPLICIT_SCANNER_BUILD: ${{ inputs.scanner_build }}" in workflow
+    assert "SCAN_RELEASE_BUILD: ${{ vars.SCAN_RELEASE_BUILD }}" in workflow
+    assert "SELECTED_SCANNER_BUILD: ${{ needs.select-build.outputs.scanner_build }}" in workflow
+    assert "ref: ${{ env.SELECTED_SCANNER_BUILD }}" in workflow
+    assert "IDE_SCANNER_BUILD_SHA: ${{ env.SELECTED_SCANNER_BUILD }}" in workflow
+    assert workflow.count("SCAN_GITHUB_SHA: ${{ env.SELECTED_SCANNER_BUILD }}") == 2
+    assert 'test "$(git rev-parse HEAD)" = "$SELECTED_SCANNER_BUILD"' in workflow
+    assert "inputs.scanner_build || github.sha" not in workflow
+    assert "inputs.scanner_build || github.ref" not in workflow
     assert '"scan"' in worker
     assert "\n          ide-scanner scan" not in workflow
     assert "IDE_SCANNER_ALLOW_REGISTRY_SHA_MISMATCH" not in worker
