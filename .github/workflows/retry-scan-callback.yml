@@ -18,6 +18,27 @@ on:
         description: Optional VS Marketplace target platform from the original job
         required: false
         type: string
+      callback_protocol:
+        description: Legacy replay by default; select prepared only for a compatible receiver, or inherit operator variable
+        required: false
+        type: choice
+        default: legacy
+        options:
+          - legacy
+          - prepared
+          - inherit
+      scan_purpose:
+        description: Verified original claim purpose (required for prepared replay of old artifacts without a receipt)
+        required: false
+        type: choice
+        default: unknown
+        options:
+          - unknown
+          - public_intelligence
+          - benchmark
+          - user_request
+          - guest_trial
+          - team_badge
 
 permissions:
   actions: read
@@ -36,6 +57,8 @@ jobs:
       SCAN_JOB_ID: ${{ inputs.job_id }}
       SOURCE_RUN_ID: ${{ inputs.source_run_id }}
       SCAN_TARGET_PLATFORM: ${{ inputs.target_platform }}
+      SCAN_PURPOSE: ${{ inputs.scan_purpose }}
+      SCAN_PREPARE_REPORT_OBJECTS: ${{ inputs.callback_protocol == 'prepared' && '1' || inputs.callback_protocol == 'inherit' && vars.SCAN_PREPARE_REPORT_OBJECTS || '0' }}
       SCAN_CALLBACK_URL: https://abscissa.dev/api/internal/scan-results
       SCAN_INTERNAL_ALLOWED_HOSTS: abscissa.dev
       SCAN_CALLBACK_SECRET: ${{ secrets.SCAN_CALLBACK_SECRET }}
@@ -69,4 +92,4 @@ jobs:
             echo "No exact bundle was found for $JOB_ID."
             exit 1
           fi
-          python scripts/callback_scan.py "$bundle"
+          python scripts/replay_scan_callback.py "$bundle"
