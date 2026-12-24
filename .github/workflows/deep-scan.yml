@@ -66,11 +66,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  select-build:
+    name: Resolve explicit scanner release
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      scanner_build: ${{ steps.pin.outputs.scanner_build }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify exact scanner release on main history
+        id: pin
+        env:
+          EXPLICIT_SCANNER_BUILD: ${{ inputs.scanner_build }}
+          SCAN_RELEASE_BUILD: ${{ vars.SCAN_RELEASE_BUILD }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/select_scanner_release.py
+
   scan:
+    needs: select-build
     name: Deep Scan worker ${{ matrix.worker }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
+      SELECTED_SCANNER_BUILD: ${{ needs.select-build.outputs.scanner_build }}
       GUARDRAILS_RUNTIME_EXTERNAL_TRACE: "1"
       GUARDRAILS_RUNTIME_BWRAP_SUDO: "1"
     strategy:
@@ -80,7 +98,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.scanner_build || github.ref }}
+          ref: ${{ env.SELECTED_SCANNER_BUILD }}
+      - name: Verify checked-out scanner release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SELECTED_SCANNER_BUILD"
       - name: Gate configured worker count
         id: worker_gate
         env:
@@ -139,7 +162,7 @@ jobs:
           SCAN_EXTENSION_VERSION: ${{ inputs.version }}
           SCAN_PURPOSE: ${{ inputs.scan_purpose }}
           SCAN_TARGET_PLATFORM: ${{ inputs.target_platform }}
-          SCAN_GITHUB_SHA: ${{ inputs.scanner_build || github.sha }}
+          SCAN_GITHUB_SHA: ${{ env.SELECTED_SCANNER_BUILD }}
           SCAN_RUNNER_SECRET: ${{ secrets.SCAN_RUNNER_SECRET }}
         run: python scripts/enqueue_scan.py
       - name: Install analyzers
@@ -158,7 +181,7 @@ jobs:
         if: steps.worker_gate.outputs.enabled == 'true'
         env:
           IDE_SCANNER_REQUIRE_PROVIDERS: semgrep,yara,dependency_intelligence
-          IDE_SCANNER_BUILD_SHA: ${{ inputs.scanner_build || github.sha }}
+          IDE_SCANNER_BUILD_SHA: ${{ env.SELECTED_SCANNER_BUILD }}
           # Large packages are handled only on the isolated cloud worker. The
           # local CLI retains its conservative 50 MiB default.
           # Agentic extensions can ship large platform runtimes. Keep the
@@ -188,7 +211,7 @@ jobs:
           # explicit for reproducible bulk scans.
           SCAN_EMPTY_CLAIM_RETRIES: "5"
           SCAN_GITHUB_RUN_ID: ${{ github.run_id }}
-          SCAN_GITHUB_SHA: ${{ inputs.scanner_build || github.sha }}
+          SCAN_GITHUB_SHA: ${{ env.SELECTED_SCANNER_BUILD }}
           SCAN_RUNNER_SECRET: ${{ secrets.SCAN_RUNNER_SECRET }}
           SCAN_CALLBACK_SECRET: ${{ secrets.SCAN_CALLBACK_SECRET }}
           # Callback URLs come from the claim response; keep report signatures
