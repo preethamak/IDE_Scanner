@@ -13,6 +13,7 @@ except ModuleNotFoundError:  # Direct `python scripts/claim_scan.py` execution.
 
 TARGET_PLATFORM_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 USER_AGENT = "ide-scanner-github-actions/1"
+KNOWN_SCAN_PURPOSES = frozenset({"public_intelligence", "benchmark", "user_request", "guest_trial", "team_badge"})
 
 
 def main() -> int:
@@ -32,14 +33,18 @@ def main() -> int:
             label="scan callback URL",
             allowed_hosts_env="SCAN_INTERNAL_ALLOWED_HOSTS",
         )
-        write_outputs({
+        purpose = job.get("scan_purpose")
+        outputs = {
             "has_job": "true",
             "job_id": str(job["id"]),
             "extension_id": str(job["extension_id"]),
             "version": str(job["version"]),
             "callback_url": str(job["callback_url"]),
             "target_platform": target_platform,
-        })
+        }
+        if isinstance(purpose, str) and purpose in KNOWN_SCAN_PURPOSES:
+            outputs["scan_purpose"] = purpose
+        write_outputs(outputs)
         print(f"Claimed {job['extension_id']}@{job['version']} from {claim_url}")
         return 0
 

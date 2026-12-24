@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -343,3 +344,17 @@ def test_worker_exits_before_claiming_when_runtime_preflight_is_unavailable() ->
     ), patch.object(run_scan_worker.claim_scan, "claim_job") as claim_job:
         assert run_scan_worker.main() == 2
     claim_job.assert_not_called()
+
+
+def test_submit_result_passes_server_bound_purpose_to_callback(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle.json"
+    bundle.write_text('{"extensions":[]}', encoding="utf-8")
+    seen = []
+    def callback(args):
+        seen.append((args, os.environ.get("SCAN_PURPOSE")))
+        return 0
+    job = {"id": "job-1", "callback_url": "https://example.invalid/callback", "scan_purpose": "public_intelligence"}
+    with patch.dict(os.environ, {"SCAN_PURPOSE": "stale"}, clear=False), patch.object(run_scan_worker.callback_scan, "main", side_effect=callback):
+        assert run_scan_worker.submit_result(job, bundle)
+        assert os.environ["SCAN_PURPOSE"] == "stale"
+    assert seen == [([str(bundle)], "public_intelligence")]

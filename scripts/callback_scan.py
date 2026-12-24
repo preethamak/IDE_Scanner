@@ -6,6 +6,7 @@ import gzip
 import json
 import os
 import sys
+import subprocess
 import time
 import urllib.request
 import urllib.error
@@ -28,6 +29,10 @@ TRANSIENT_UPSTREAM_MARKERS = (
     "web server is returning an unknown error",
 )
 USER_AGENT = "ide-scanner-github-actions/1"
+MAX_CALLBACK_BYTES = 10 * 1024 * 1024
+MAX_DECODED_CALLBACK_BYTES = 50 * 1024 * 1024
+MAX_PREPARED_OUTPUT_BYTES = 12 * 1024 * 1024
+KNOWN_SCAN_PURPOSES = frozenset({"public_intelligence", "benchmark", "user_request", "guest_trial", "team_badge"})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,7 +43,15 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("target platform is invalid")
     value = {"job_id": os.environ["SCAN_JOB_ID"], "target_platform": target_platform or None}
     if bundle_path and bundle_path.exists():
+        prepare_enabled = os.environ.get("SCAN_PREPARE_REPORT_OBJECTS") == "1"
+        if prepare_enabled and bundle_path.stat().st_size > MAX_DECODED_CALLBACK_BYTES:
+            raise RuntimeError("Prepared report bundle exceeds callback bound")
         value["bundle"] = json.loads(bundle_path.read_text(encoding="utf-8"))
+        if prepare_enabled:
+            purpose = os.environ.get("SCAN_PURPOSE", "")
+            if purpose not in KNOWN_SCAN_PURPOSES:
+                raise RuntimeError("Prepared report requires a known claim scan purpose")
+            value["prepared_report_objects"] = prepare_report_objects(value["bundle"], purpose)
     else:
         value["error"] = os.environ.get("SCAN_ERROR", "Deep Scan workflow failed before producing a report.")
     payload = encoded_payload(value)
@@ -77,8 +90,45 @@ def is_retryable_http_error(status: int, detail: str) -> bool:
     return status == 422 and any(marker in normalized for marker in TRANSIENT_UPSTREAM_MARKERS)
 
 
+def prepare_report_objects(bundle: object, purpose: str) -> dict[str, object]:
+    """Run the exact JS compaction/encoding contract outside the web Worker.
+
+    Only the signed callback receives the resulting compressed candidates. The
+    helper has no API credentials, arbitrary URL or object-store access.
+    """
+    if purpose not in KNOWN_SCAN_PURPOSES:
+        raise RuntimeError("Prepared report requires a known claim scan purpose")
+    input_bytes = json.dumps({"bundle": bundle, "scan_purpose": purpose}, separators=(",", ":"), allow_nan=False).encode()
+    if len(input_bytes) > MAX_DECODED_CALLBACK_BYTES:
+        raise RuntimeError("Prepared report input exceeds callback bound")
+    helper = Path(__file__).with_name("prepare_report_objects.mjs")
+    try:
+        result = subprocess.run(
+            ["node", str(helper)], input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=60, check=False,
+            env={"PATH": os.environ.get("PATH", os.defpath)},
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError("Prepared report helper is unavailable or timed out") from error
+    # Do not print helper stderr: malformed report data can contain sensitive
+    # evidence, and errors should remain generic on this transport boundary.
+    if result.returncode != 0 or not result.stdout or len(result.stdout) > MAX_PREPARED_OUTPUT_BYTES:
+        raise RuntimeError("Prepared report helper rejected or exceeded its output bound")
+    prepared = json.loads(result.stdout)
+    if not isinstance(prepared, dict) or prepared.get("format") != "abscissa-prepared-report-objects-v1":
+        raise RuntimeError("Prepared report helper returned an invalid contract")
+    return prepared
+
+
 def encoded_payload(value: dict[str, object]) -> bytes:
-    return gzip.compress(json.dumps(value, separators=(",", ":")).encode(), compresslevel=9)
+    prepared = "prepared_report_objects" in value
+    raw = json.dumps(value, separators=(",", ":"), allow_nan=not prepared).encode()
+    if prepared and len(raw) > MAX_DECODED_CALLBACK_BYTES:
+        raise RuntimeError("Prepared callback exceeds decoded transport bound")
+    payload = gzip.compress(raw, compresslevel=9)
+    if prepared and len(payload) > MAX_CALLBACK_BYTES:
+        raise RuntimeError("Prepared callback exceeds compressed transport bound")
+    return payload
 
 
 def signed_request(payload: bytes) -> urllib.request.Request:

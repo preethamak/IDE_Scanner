@@ -191,6 +191,9 @@ jobs:
           SCAN_GITHUB_SHA: ${{ inputs.scanner_build || github.sha }}
           SCAN_RUNNER_SECRET: ${{ secrets.SCAN_RUNNER_SECRET }}
           SCAN_CALLBACK_SECRET: ${{ secrets.SCAN_CALLBACK_SECRET }}
+          # Explicitly opt in only after the deployed web receiver and the
+          # bound scanner build support the same prepared-object contract.
+          SCAN_PREPARE_REPORT_OBJECTS: ${{ vars.SCAN_PREPARE_REPORT_OBJECTS || '0' }}
           # Callback URLs come from the claim response; keep report signatures
           # on the GuardRails control-plane origin even if queue data is stale
           # or tampered with.
