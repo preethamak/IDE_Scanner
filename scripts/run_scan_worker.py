@@ -10,10 +10,11 @@ import time
 from pathlib import Path
 
 try:
-    from scripts import callback_scan, claim_scan
+    from scripts import callback_scan, claim_scan, callback_receipt
 except ModuleNotFoundError:  # Direct `python scripts/run_scan_worker.py` execution.
     import callback_scan  # type: ignore[no-redef]
     import claim_scan  # type: ignore[no-redef]
+    import callback_receipt  # type: ignore[no-redef]
 
 from ide_scanner.sandbox_runner import sandbox_preflight
 
@@ -351,6 +352,13 @@ def submit_result(
         }
     ):
         try:
+            if bundle_path is not None:
+                try:
+                    callback_receipt.write_callback_receipt(bundle_path, job, os.environ.get("SCAN_GITHUB_SHA", ""))
+                except (OSError, ValueError):
+                    # The receipt is replay evidence only. A normal callback
+                    # must not fail because its optional artifact could not be saved.
+                    print("Callback replay receipt could not be saved.", file=sys.stderr)
             callback_scan.main([str(bundle_path)] if bundle_path else [])
             return True
         except Exception as error:  # noqa: BLE001 - callback status is reflected in D1 and the run summary.
