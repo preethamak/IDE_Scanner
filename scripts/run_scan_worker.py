@@ -346,6 +346,7 @@ def submit_result(
             "SCAN_JOB_ID": str(job["id"]),
             "SCAN_CALLBACK_URL": str(job["callback_url"]),
             "SCAN_TARGET_PLATFORM": str(job.get("target_platform") or ""),
+            "SCAN_PURPOSE": str(job.get("scan_purpose") or ""),
             "SCAN_ERROR": error_message or "Deep Scan failed before a canonical report was produced.",
         }
     ):
@@ -363,6 +364,7 @@ def report_failure(job: dict[str, object], error_message: str) -> bool:
             "SCAN_JOB_ID": str(job["id"]),
             "SCAN_CALLBACK_URL": str(job["callback_url"]),
             "SCAN_TARGET_PLATFORM": str(job.get("target_platform") or ""),
+            "SCAN_PURPOSE": str(job.get("scan_purpose") or ""),
             "SCAN_ERROR": error_message,
         }
     ):
