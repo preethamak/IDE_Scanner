@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import gzip
 import json
+import math
 import os
 import sys
 import subprocess
@@ -12,6 +13,7 @@ import urllib.request
 import urllib.error
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
     from scripts.secure_http import install_secure_opener, validate_endpoint_url
@@ -54,6 +56,45 @@ class CallbackStorageDeferred(RuntimeError):
         super().__init__(message + " Preserve the exact callback evidence for replay.")
 
 
+def same_callback_endpoint(configured: str, response_url: str) -> bool:
+    """Only classify a response from the configured HTTPS path and query.
+
+    The existing opener still permits same-origin redirects. Those responses
+    keep their legacy retry behavior unless the exact endpoint is unchanged.
+    """
+    def identity(value: str) -> tuple[str, str, int, str, str] | None:
+        try:
+            url = urlsplit(value)
+            if url.scheme.lower() != "https" or not url.hostname or url.username is not None or url.password is not None:
+                return None
+            return (url.scheme.lower(), url.hostname.lower().rstrip("."), url.port if url.port is not None else 443, url.path or "/", url.query)
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    expected = identity(configured)
+    return expected is not None and expected == identity(response_url)
+
+
+def strict_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate callback response key")
+        result[key] = value
+    return result
+
+
+def reject_json_constant(_value: str) -> object:
+    raise ValueError("Invalid callback response constant")
+
+
+def finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Invalid callback response number")
+    return number
+
+
 def storage_deferral(status: int, raw: bytes, retry_after: str | None) -> CallbackStorageDeferred | None:
     """Recognize only exact status/code pairs from the validated HTTPS endpoint.
 
@@ -63,7 +104,7 @@ def storage_deferral(status: int, raw: bytes, retry_after: str | None) -> Callba
     if status not in (429, 507) or len(raw) > MAX_CALLBACK_ERROR_BYTES:
         return None
     try:
-        body = json.loads(raw.decode("utf-8"))
+        body = json.loads(raw.decode("utf-8"), object_pairs_hook=strict_json_object, parse_constant=reject_json_constant, parse_float=finite_json_float)
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(body, dict):
@@ -109,8 +150,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def submit_callback(payload: bytes) -> str:
+    configured_url = os.environ["SCAN_CALLBACK_URL"]
     validate_endpoint_url(
-        os.environ["SCAN_CALLBACK_URL"],
+        configured_url,
         label="scan callback URL",
         allowed_hosts_env="SCAN_INTERNAL_ALLOWED_HOSTS",
     )
@@ -124,9 +166,10 @@ def submit_callback(payload: bytes) -> str:
             try:
                 raw = error.read(MAX_CALLBACK_ERROR_BYTES + 1)
                 retry_after = error.headers.get("Retry-After") if error.headers else None
+                response_url = error.geturl()
             finally:
                 error.close()
-            deferred = storage_deferral(error.code, raw, retry_after)
+            deferred = storage_deferral(error.code, raw, retry_after) if same_callback_endpoint(configured_url, response_url) else None
             if deferred is not None:
                 raise deferred from None
             detail = raw[:MAX_CALLBACK_ERROR_BYTES].decode("utf-8", errors="replace")

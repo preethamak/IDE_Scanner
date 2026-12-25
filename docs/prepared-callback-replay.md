@@ -19,7 +19,9 @@ The existing worker-1 artifact lookup is unchanged. This PR does not dispatch a 
 The web callback receiver distinguishes a full storage generation (HTTP 507,
 `scan_storage_capacity_exceeded`) from explicit daily quota (HTTP 429,
 `daily_read_quota` or `daily_write_quota`). The validated HTTPS callback
-client recognizes only those exact status/code pairs in a bounded response,
+client recognizes only those exact status/code pairs in a bounded, strict JSON
+response from the configured callback path and query (duplicate keys and
+nonstandard constants are rejected; redirected responses keep legacy behavior),
 stops that submission after one response, and stops claiming further work.
 It does not send a second failure callback, mark the scan rejected, or sleep
 a runner until the UTC reset. The existing bundle and optional verified

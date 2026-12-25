@@ -169,7 +169,12 @@ class CallbackScanTests(unittest.TestCase):
 
     def test_unknown_or_truncated_429_preserves_ordinary_bounded_retry(self) -> None:
         for body in (b'{"code":"rate_limited"}', b'{"code":"scan_storage_capacity_exceeded"}',
-                     b'{"code":"daily_read_quota","padding":"' + b"x" * 3000 + b'"}', b"gateway HTML", b"[" * 1000 + b"]" * 1000):
+                     b'{"code":"daily_read_quota","padding":"' + b"x" * 3000 + b'"}', b"gateway HTML", b"[" * 1000 + b"]" * 1000,
+                     b'{"code":"rate_limited","code":"daily_read_quota"}',
+                     b'{"code":"daily_read_quota","nested":{"x":1,"x":2}}',
+                     b'{"code":"daily_read_quota","value":NaN}',
+                     b'{"code":"daily_read_quota","value":Infinity}',
+                     b'{"code":"daily_read_quota","value":1e9999}'):
             with self.subTest(body=body[:35]):
                 fp = io.BytesIO(body)
                 error = urllib.error.HTTPError("https://example.invalid/callback", 429, "Too many requests",
@@ -197,3 +202,52 @@ class CallbackScanTests(unittest.TestCase):
             self.assertIsNone(deferred.callback_state)
             self.assertNotIn("fixture-private-state", str(deferred))
         self.assertIsNone(callback_scan.storage_deferral(503, b'{"code":"daily_read_quota"}', "60"))
+
+
+    def test_redirected_response_cannot_trigger_storage_deferral_on_another_endpoint(self) -> None:
+        configured = "https://example.invalid/callback?scope=one"
+        for redirected in (
+            "https://example.invalid/other?scope=one",
+            "https://example.invalid/callback?scope=two",
+        ):
+            with self.subTest(redirected=redirected):
+                error = urllib.error.HTTPError(
+                    redirected, 429, "Too many requests", {"Retry-After": "43200"},
+                    io.BytesIO(b'{"code":"daily_read_quota"}'),
+                )
+                response = MagicMock()
+                response.__enter__.return_value.read.return_value = b'{"scan_id":"fixture"}'
+                with (
+                    patch.dict(callback_scan.os.environ, {"SCAN_CALLBACK_SECRET": "fixture-secret", "SCAN_CALLBACK_URL": configured, "SCAN_INTERNAL_ALLOWED_HOSTS": "example.invalid"}),
+                    patch.object(callback_scan.urllib.request, "urlopen", side_effect=[error, response]) as urlopen,
+                    patch.object(callback_scan.time, "sleep") as sleep,
+                ):
+                    self.assertEqual(callback_scan.submit_callback(b"exact-payload"), '{"scan_id":"fixture"}')
+                self.assertEqual(urlopen.call_count, 2)
+                sleep.assert_called_once_with(2)
+
+    def test_endpoint_identity_normalizes_origin_but_preserves_path_and_query(self) -> None:
+        configured = "https://EXAMPLE.invalid:443/callback?scope=one"
+        self.assertTrue(callback_scan.same_callback_endpoint(configured, "https://example.invalid/callback?scope=one"))
+        for response_url in (
+            "https://example.invalid/callback?scope=two", "https://example.invalid/callback/",
+            "https://example.invalid/other?scope=one", "https://other.invalid/callback?scope=one",
+            "http://example.invalid/callback?scope=one", "https://example.invalid:444/callback?scope=one", "https://example.invalid:0/callback?scope=one",
+            "https://user@example.invalid/callback?scope=one",
+        ):
+            self.assertFalse(callback_scan.same_callback_endpoint(configured, response_url))
+
+    def test_exact_endpoint_507_defers_but_redirected_507_retains_existing_nonretry_error(self) -> None:
+        configured = "https://example.invalid/callback"
+        error = urllib.error.HTTPError("https://example.invalid/other", 507, "Storage unavailable", {},
+                                      io.BytesIO(b'{"code":"scan_storage_capacity_exceeded"}'))
+        with (
+            patch.dict(callback_scan.os.environ, {"SCAN_CALLBACK_SECRET": "fixture-secret", "SCAN_CALLBACK_URL": configured, "SCAN_INTERNAL_ALLOWED_HOSTS": "example.invalid"}),
+            patch.object(callback_scan.urllib.request, "urlopen", side_effect=error) as urlopen,
+            patch.object(callback_scan.time, "sleep") as sleep,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            callback_scan.submit_callback(b"exact-payload")
+        self.assertNotIsInstance(raised.exception, callback_scan.CallbackStorageDeferred)
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
