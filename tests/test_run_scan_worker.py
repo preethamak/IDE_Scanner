@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import io
 import json
+import urllib.error
 import os
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from scripts import run_scan_worker
 
@@ -362,3 +366,88 @@ def test_submit_result_passes_server_bound_purpose_to_callback(tmp_path: Path) -
     assert receipt["job_id"] == job["id"]
     assert receipt["scan_purpose"] == "public_intelligence"
     assert receipt["bundle_sha256"] == run_scan_worker.callback_receipt.bundle_digest(bundle)
+
+
+@pytest.mark.parametrize(("status", "code", "retry_after"), [
+    (507, "scan_storage_capacity_exceeded", None),
+    (429, "daily_read_quota", "43200"),
+    (429, "daily_write_quota", "60"),
+])
+def test_storage_deferral_stops_claim_drain_and_preserves_exact_replay_artifact(
+    tmp_path: Path, status: int, code: str, retry_after: str | None,
+) -> None:
+    job = {
+        "id": "550e8400-e29b-41d4-a716-446655440000",
+        "extension_id": "fixture.extension", "version": "1.0.0",
+        "callback_url": "https://example.invalid/callback",
+        "scan_purpose": "public_intelligence",
+    }
+    exact = b'{"extensions":[{"extension_id":"fixture.extension","version":"1.0.0"}]}\n'
+    bundle = tmp_path / f"{job['id']}.json"
+
+    def produce_bundle(_job, path, *, timeout_seconds):
+        path.write_bytes(exact)
+        return True
+
+    error = urllib.error.HTTPError(
+        job["callback_url"], status, "Storage unavailable",
+        {"Retry-After": retry_after} if retry_after is not None else {},
+        io.BytesIO(json.dumps({"code": code, "callback_state": "result_saved"}).encode()),
+    )
+    with patch.dict(os.environ, {
+        "SCAN_CLAIM_URLS": "https://example.invalid/claim",
+        "SCAN_INTERNAL_ALLOWED_HOSTS": "example.invalid",
+        "SCAN_CALLBACK_SECRET": "fixture-secret",
+        "SCAN_JOBS_PER_WORKER": "4",
+        "SCAN_EMPTY_CLAIM_RETRIES": "0",
+        "IDE_SCANNER_WORKER_ARTIFACTS": str(tmp_path),
+    }, clear=True), patch.object(run_scan_worker, "sandbox_preflight", return_value={"status": "ready"}), patch.object(
+        run_scan_worker.claim_scan, "claim_job", side_effect=[job, None]
+    ) as claim, patch.object(run_scan_worker, "run_scan", side_effect=produce_bundle) as scan, patch.object(
+        run_scan_worker.callback_scan.urllib.request, "urlopen", side_effect=error
+    ) as submit, patch.object(run_scan_worker, "report_failure") as fail, patch.object(run_scan_worker.time, "sleep") as sleep:
+        assert run_scan_worker.main() == 1
+
+    claim.assert_called_once()
+    scan.assert_called_once()
+    submit.assert_called_once()
+    fail.assert_not_called()
+    sleep.assert_not_called()
+    assert bundle.read_bytes() == exact
+    receipt = json.loads(bundle.with_suffix(".callback.json").read_text())
+    assert receipt["job_id"] == job["id"]
+    assert receipt["scan_purpose"] == job["scan_purpose"]
+    assert receipt["bundle_sha256"] == run_scan_worker.callback_receipt.bundle_digest(bundle)
+
+
+def test_storage_deferral_on_failure_callback_does_not_submit_another_failure(tmp_path: Path) -> None:
+    job = {
+        "id": "550e8400-e29b-41d4-a716-446655440000",
+        "extension_id": "fixture.extension", "version": "1.0.0",
+        "callback_url": "https://example.invalid/callback",
+    }
+    error = run_scan_worker.callback_scan.CallbackStorageDeferred(507, "scan_storage_capacity_exceeded", None, None)
+    with patch.dict(os.environ, {
+        "SCAN_CLAIM_URLS": "https://example.invalid/claim",
+        "SCAN_JOBS_PER_WORKER": "4",
+        "SCAN_EMPTY_CLAIM_RETRIES": "0",
+        "IDE_SCANNER_WORKER_ARTIFACTS": str(tmp_path),
+    }, clear=True), patch.object(run_scan_worker, "sandbox_preflight", return_value={"status": "ready"}), patch.object(
+        run_scan_worker.claim_scan, "claim_job", side_effect=[job, None]
+    ) as claim, patch.object(run_scan_worker, "run_scan", side_effect=RuntimeError("fixture scanner failure")), patch.object(
+        run_scan_worker.callback_scan, "main", side_effect=error
+    ) as submit:
+        assert run_scan_worker.main() == 1
+    claim.assert_called_once()
+    submit.assert_called_once_with([])
+
+
+@pytest.mark.parametrize("status", [429, 507])
+def test_storage_response_at_claim_does_not_retry_or_send_callback(status: int) -> None:
+    with patch.object(run_scan_worker.claim_scan, "claim_job", side_effect=RuntimeError(f"Scan claim returned HTTP {status}")) as claim, patch.object(
+        run_scan_worker.time, "sleep"
+    ) as sleep:
+        with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+            run_scan_worker.claim_with_retries("https://example.invalid/claim", job_id=None, runner_suffix="0", retries=5, error_retries=8)
+    claim.assert_called_once()
+    sleep.assert_not_called()
