@@ -18,6 +18,7 @@ try:
 except ModuleNotFoundError:  # Direct `python scripts/callback_scan.py` execution.
     from secure_http import install_secure_opener, validate_endpoint_url  # type: ignore[no-redef]
 
+MAX_CALLBACK_ERROR_BYTES = 2000
 CALLBACK_ATTEMPTS = 4
 CALLBACK_RETRY_DELAYS_SECONDS = (2, 5, 10)
 RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -33,6 +34,54 @@ MAX_CALLBACK_BYTES = 10 * 1024 * 1024
 MAX_DECODED_CALLBACK_BYTES = 50 * 1024 * 1024
 MAX_PREPARED_OUTPUT_BYTES = 12 * 1024 * 1024
 KNOWN_SCAN_PURPOSES = frozenset({"public_intelligence", "benchmark", "user_request", "guest_trial", "team_badge"})
+
+
+class CallbackStorageDeferred(RuntimeError):
+    """Trusted callback response requires operator recovery or the UTC reset."""
+
+    def __init__(self, status: int, code: str, retry_after_seconds: int | None, callback_state: str | None):
+        self.status = status
+        self.code = code
+        self.retry_after_seconds = retry_after_seconds
+        self.callback_state = callback_state
+        message = f"Scan callback deferred (HTTP {status}, {code})."
+        if retry_after_seconds is not None:
+            message += f" Retry after {retry_after_seconds} seconds."
+        if callback_state == "result_saved":
+            message += " Result was saved; reconciliation remains deferred."
+        elif callback_state == "processing_completed":
+            message += " Callback processing completed; reconciliation remains deferred."
+        super().__init__(message + " Preserve the exact callback evidence for replay.")
+
+
+def storage_deferral(status: int, raw: bytes, retry_after: str | None) -> CallbackStorageDeferred | None:
+    """Recognize only exact status/code pairs from the validated HTTPS endpoint.
+
+    A provider outage, proxy HTML, arbitrary 429, or truncated body must retain
+    existing bounded retry behavior. The reset hint is for reporting only.
+    """
+    if status not in (429, 507) or len(raw) > MAX_CALLBACK_ERROR_BYTES:
+        return None
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    code = body.get("code")
+    if status == 507 and code != "scan_storage_capacity_exceeded":
+        return None
+    if status == 429 and code not in ("daily_read_quota", "daily_write_quota"):
+        return None
+    seconds = None
+    if status == 429 and isinstance(retry_after, str) and re.fullmatch(r"[0-9]{1,5}", retry_after):
+        value = int(retry_after)
+        if 1 <= value <= 86400:
+            seconds = value
+    state = body.get("callback_state")
+    if state not in ("result_saved", "processing_completed"):
+        state = None
+    return CallbackStorageDeferred(status, code, seconds, state)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -72,7 +121,15 @@ def submit_callback(payload: bytes) -> str:
             with urllib.request.urlopen(signed_request(payload), timeout=60) as response:
                 return response.read().decode()
         except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")[:2000]
+            try:
+                raw = error.read(MAX_CALLBACK_ERROR_BYTES + 1)
+                retry_after = error.headers.get("Retry-After") if error.headers else None
+            finally:
+                error.close()
+            deferred = storage_deferral(error.code, raw, retry_after)
+            if deferred is not None:
+                raise deferred from None
+            detail = raw[:MAX_CALLBACK_ERROR_BYTES].decode("utf-8", errors="replace")
             last_error = RuntimeError(f"Scan callback returned HTTP {error.code}: {detail}")
             if not is_retryable_http_error(error.code, detail):
                 raise last_error from error
