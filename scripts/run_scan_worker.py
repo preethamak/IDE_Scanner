@@ -79,10 +79,24 @@ def main() -> int:
                     callback_failures += 1
             else:
                 completed += 1
+        except callback_scan.CallbackStorageDeferred as error:
+            # The signed submission was deferred, not a scanner rejection.
+            # Retain the bundle/receipt and stop claiming until recovery.
+            failures += 1
+            callback_failures += 1
+            print(str(error), file=sys.stderr)
+            break
         except Exception as error:  # noqa: BLE001 - report one bad artifact, then drain the queue.
             failures += 1
-            if not report_failure(job, f"Deep Scan worker failed: {type(error).__name__}: {error}"):
+            try:
+                if not report_failure(job, f"Deep Scan worker failed: {type(error).__name__}: {error}"):
+                    callback_failures += 1
+            except callback_scan.CallbackStorageDeferred as deferred:
+                # The failure callback itself was deferred by storage; don't
+                # send another terminal callback or claim another job.
                 callback_failures += 1
+                print(str(deferred), file=sys.stderr)
+                break
         if exact_job_id:
             break
 
@@ -361,6 +375,8 @@ def submit_result(
                     print("Callback replay receipt could not be saved.", file=sys.stderr)
             callback_scan.main([str(bundle_path)] if bundle_path else [])
             return True
+        except callback_scan.CallbackStorageDeferred:
+            raise
         except Exception as error:  # noqa: BLE001 - callback status is reflected in D1 and the run summary.
             print(f"Callback failed for {job['id']}: {error}", file=sys.stderr)
             return False
@@ -379,6 +395,8 @@ def report_failure(job: dict[str, object], error_message: str) -> bool:
         try:
             callback_scan.main([])
             return True
+        except callback_scan.CallbackStorageDeferred:
+            raise
         except Exception as error:  # noqa: BLE001 - preserve the original failure and continue draining.
             print(f"Failure callback failed for {job['id']}: {error}", file=sys.stderr)
             return False
