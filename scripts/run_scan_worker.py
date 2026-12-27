@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from http.client import HTTPException
 from pathlib import Path
 
 try:
@@ -464,16 +465,22 @@ def claim_storage_deferral(url: str, error: RuntimeError) -> dict[str, object] |
     cause = error.__cause__
     if not isinstance(cause, claim_scan.urllib.error.HTTPError) or cause.code not in (429, 507):
         return None
+    deferred = None
     try:
-        if not callback_scan.same_callback_endpoint(url, cause.geturl()):
-            return None
-        raw = cause.read(callback_scan.MAX_CALLBACK_ERROR_BYTES + 1)
-        retry_after = cause.headers.get("Retry-After") if cause.headers else None
-        deferred = callback_scan.storage_deferral(cause.code, raw, retry_after)
-    except (OSError, ValueError):
-        return None
+        if callback_scan.same_callback_endpoint(url, cause.geturl()):
+            raw = cause.read(callback_scan.MAX_CALLBACK_ERROR_BYTES + 1)
+            retry_after = cause.headers.get("Retry-After") if cause.headers else None
+            deferred = callback_scan.storage_deferral(cause.code, raw, retry_after)
+    except (OSError, ValueError, EOFError, HTTPException):
+        # A read/truncation error cannot establish the typed response.
+        deferred = None
     finally:
-        cause.close()
+        try:
+            cause.close()
+        except (OSError, ValueError, EOFError, HTTPException):
+            # Preserve the original RuntimeError; a failed stream close
+            # must not turn an uncertain response into a typed deferral.
+            deferred = None
     if deferred is None:
         return None
     # Never propagate callback-only fields or provider text from a claim.
