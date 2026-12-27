@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from http.client import HTTPException
 from pathlib import Path
 
 try:
@@ -54,13 +55,27 @@ def main() -> int:
         job_id = exact_job_id if index == 0 and exact_job_id else None
         if index == 0 and not job_id and enqueued_job_id:
             job_id = enqueued_job_id
-        job = claim_with_retries(
-            claim_url(),
-            job_id=job_id,
-            runner_suffix=str(index),
-            retries=0 if job_id else empty_claim_retries,
-            error_retries=claim_error_retries,
-        )
+        url = claim_url()
+        try:
+            job = claim_with_retries(
+                url,
+                job_id=job_id,
+                runner_suffix=str(index),
+                retries=0 if job_id else empty_claim_retries,
+                error_retries=claim_error_retries,
+            )
+        except RuntimeError as error:
+            deferred = claim_storage_deferral(url, error)
+            if deferred is None:
+                raise
+            # No job was returned: this is infrastructure deferral, not a
+            # rejected scan or an empty queue. Retain a failed worker status.
+            print(json.dumps({
+                "completed": completed, "failures": failures, "max_jobs": max_jobs,
+                "claim_deferred": deferred,
+            }, sort_keys=True))
+            print("Scan claim deferred; no further claims or callbacks.", file=sys.stderr)
+            return 1
         if job is None:
             break
 
@@ -443,6 +458,37 @@ def bounded_job_timeout(value: str) -> int:
     if not 60 <= timeout <= 1800:
         raise RuntimeError("SCAN_JOB_TIMEOUT_SECONDS must be an integer between 60 and 1800")
     return timeout
+
+
+def claim_storage_deferral(url: str, error: RuntimeError) -> dict[str, object] | None:
+    """Classify the claim transport's direct HTTP error, not its message."""
+    cause = error.__cause__
+    if not isinstance(cause, claim_scan.urllib.error.HTTPError) or cause.code not in (429, 507):
+        return None
+    deferred = None
+    try:
+        if callback_scan.same_callback_endpoint(url, cause.geturl()):
+            raw = cause.read(callback_scan.MAX_CALLBACK_ERROR_BYTES + 1)
+            retry_after = cause.headers.get("Retry-After") if cause.headers else None
+            deferred = callback_scan.storage_deferral(cause.code, raw, retry_after)
+    except (OSError, ValueError, EOFError, HTTPException):
+        # A read/truncation error cannot establish the typed response.
+        deferred = None
+    finally:
+        try:
+            cause.close()
+        except (OSError, ValueError, EOFError, HTTPException):
+            # Preserve the original RuntimeError; a failed stream close
+            # must not turn an uncertain response into a typed deferral.
+            deferred = None
+    if deferred is None:
+        return None
+    # Never propagate callback-only fields or provider text from a claim.
+    return {
+        "http_status": deferred.status,
+        "code": deferred.code,
+        "retry_after_seconds": deferred.retry_after_seconds,
+    }
 
 
 def claim_with_retries(
