@@ -247,6 +247,17 @@ class GenerationTransportTests(unittest.TestCase):
                 open_url.assert_called_once()
                 sleep.assert_not_called()
 
+    def test_fresh_unknown_callback_error_does_not_echo_provider_text(self):
+        with patch.dict(os.environ, environment(), clear=True), patch(
+            "urllib.request.urlopen", side_effect=urllib.error.HTTPError(
+                ENDPOINTS["callback"], 422, "reject", {}, BytesIO(b"synthetic sensitive source detail")
+            )
+        ) as open_url:
+            with self.assertRaises(RuntimeError) as error:
+                callback_scan.main([])
+            self.assertNotIn("sensitive source detail", str(error.exception))
+            open_url.assert_called_once()
+
     def test_legacy_missing_generation_stays_legacy_and_never_accepts_staging_echo(self):
         old_url = "https://abscissa.dev/api/internal/scan-jobs/claim"
         env = {"SCAN_CLAIM_URLS": old_url, "SCAN_RUNNER_SECRET": "fixture", "SCAN_GITHUB_SHA": "a"*40}
