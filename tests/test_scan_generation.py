@@ -57,6 +57,7 @@ def environment(**updates):
         "SCAN_RUNNER_SECRET": "fixture-runner-not-real",
         "SCAN_CALLBACK_SECRET": "fixture-signature-not-real",
         "SCAN_GITHUB_SHA": "a" * 40,
+        "IDE_SCANNER_BUILD_SHA": "a" * 40,
         "SCAN_EXTENSION_ID": "publisher.extension",
         "SCAN_EXTENSION_VERSION": "1.0.0",
         "SCAN_PURPOSE": "public_intelligence",
@@ -258,6 +259,56 @@ class GenerationTransportTests(unittest.TestCase):
             self.assertNotIn("sensitive source detail", str(error.exception))
             open_url.assert_called_once()
 
+    def test_fresh_build_context_and_unsupported_registry_fail_before_network(self):
+        for updates, call in [
+            ({"SCAN_GITHUB_SHA": "A" * 40}, claim_scan.main),
+            ({"SCAN_GITHUB_SHA": "a" * 40 + "\n"}, claim_scan.main),
+            ({"SCAN_REGISTRY": "openvsx"}, enqueue_scan.main),
+        ]:
+            with self.subTest(updates=updates), patch.dict(os.environ, environment(**updates), clear=True), patch(
+                "urllib.request.urlopen"
+            ) as open_url:
+                with self.assertRaises(scan_generation.GenerationProtocolError):
+                    call()
+                open_url.assert_not_called()
+        with patch.dict(os.environ, environment(IDE_SCANNER_BUILD_SHA="b"*40), clear=True), patch.object(
+            run_scan_worker, "require_runtime_preflight"
+        ) as preflight, patch("urllib.request.urlopen") as open_url, patch.object(
+            run_scan_worker.subprocess, "Popen"
+        ) as acquire:
+            self.assertEqual(run_scan_worker.main(), 2)
+            preflight.assert_not_called()
+            open_url.assert_not_called()
+            with self.assertRaises(scan_generation.GenerationProtocolError):
+                run_scan_worker.run_scan(claimed(), Path("/synthetic/bundle.json"))
+            acquire.assert_not_called()
+        with patch.dict(os.environ, {}, clear=True), patch.object(run_scan_worker.subprocess, "Popen") as acquire:
+            with self.assertRaises(scan_generation.GenerationProtocolError):
+                run_scan_worker.run_scan(claimed(), Path("/synthetic/bundle.json"))
+            acquire.assert_not_called()
+
+    def test_legacy_direct_transport_rejects_known_fresh_gzip_envelope(self):
+        endpoint = "https://abscissa.dev/api/internal/scan-results"
+        env = {
+            "SCAN_CALLBACK_URL": endpoint, "SCAN_INTERNAL_ALLOWED_HOSTS": "abscissa.dev",
+            "SCAN_CALLBACK_SECRET": "fixture",
+        }
+        for generation in (GEN, None):
+            with self.subTest(generation=generation), patch.dict(os.environ, env, clear=True), patch(
+                "urllib.request.urlopen"
+            ) as open_url:
+                payload = gzip.compress(json.dumps({"job_id": JOB, "scan_generation": generation, "error": "fixture"}).encode())
+                with self.assertRaises(scan_generation.GenerationProtocolError):
+                    callback_scan.submit_callback(payload)
+                open_url.assert_not_called()
+        # Omitted-field, valid legacy bytes still sign and send unchanged.
+        payload = gzip.compress(json.dumps({"job_id": JOB, "error": "fixture"}).encode())
+        with patch.dict(os.environ, env, clear=True), patch(
+            "urllib.request.urlopen", return_value=Response(endpoint, {"status": "failed"})
+        ) as open_url:
+            self.assertEqual(json.loads(callback_scan.submit_callback(payload)), {"status": "failed"})
+            self.assertEqual(open_url.call_args.args[0].data, payload)
+
     def test_legacy_missing_generation_stays_legacy_and_never_accepts_staging_echo(self):
         old_url = "https://abscissa.dev/api/internal/scan-jobs/claim"
         env = {"SCAN_CLAIM_URLS": old_url, "SCAN_RUNNER_SECRET": "fixture", "SCAN_GITHUB_SHA": "a"*40}
@@ -343,7 +394,12 @@ class GenerationReceiptTests(unittest.TestCase):
                 callback_receipt.write_callback_receipt(bundle, {k: v for k, v in claimed().items() if k != "scan_generation"}, "a"*40)
                 with self.assertRaises(ValueError):
                     replay_scan_callback.main([str(bundle)])
+                with self.assertRaises(ValueError):
+                    callback_receipt.write_callback_receipt(bundle, claimed(), "")
                 callback_receipt.write_callback_receipt(bundle, claimed(), "a"*40)
+                with patch.dict(os.environ, environment(SCAN_GITHUB_SHA="b"*40, IDE_SCANNER_BUILD_SHA="b"*40), clear=True):
+                    with self.assertRaises(ValueError):
+                        replay_scan_callback.main([str(bundle)])
                 bundle.write_text('{"extensions":[{}]}', encoding="utf-8")
                 with self.assertRaises(scan_generation.GenerationProtocolError):
                     callback_scan.main([str(bundle)])
