@@ -29,11 +29,12 @@ def main() -> int:
         return 0
     if not all((extension_id, version, purpose)):
         raise RuntimeError("extension id, version, and purpose must be provided together")
+    scan_generation.require_scanner_build(generation)
     if generation is not None and (
         not scan_generation.EXTENSION_RE.fullmatch(extension_id)
         or not scan_generation.VERSION_RE.fullmatch(version)
         or purpose not in ("public_intelligence", "benchmark")
-        or not re.fullmatch(r"[0-9a-f]{40}", os.environ.get("SCAN_GITHUB_SHA", ""))
+        or os.environ.get("SCAN_REGISTRY", "vs-marketplace") != "vs-marketplace"
     ):
         raise scan_generation.GenerationProtocolError("Fresh enqueue requires exact canonical work identity.")
     endpoint = os.environ["SCAN_ENQUEUE_URL"]
