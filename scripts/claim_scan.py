@@ -7,8 +7,10 @@ import urllib.request
 import re
 
 try:
+    from scripts import scan_generation
     from scripts.secure_http import SameOriginPostRedirect, validate_endpoint_url
 except ModuleNotFoundError:  # Direct `python scripts/claim_scan.py` execution.
+    import scan_generation  # type: ignore[no-redef]
     from secure_http import SameOriginPostRedirect, validate_endpoint_url  # type: ignore[no-redef]
 
 TARGET_PLATFORM_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
@@ -17,11 +19,16 @@ KNOWN_SCAN_PURPOSES = frozenset({"public_intelligence", "benchmark", "user_reque
 
 
 def main() -> int:
-    urllib.request.install_opener(urllib.request.build_opener(_PostPreservingRedirect()))
+    generation = scan_generation.configured_generation()
+    if generation is None:
+        urllib.request.install_opener(urllib.request.build_opener(_PostPreservingRedirect()))
+    else:
+        scan_generation.install_generation_opener()
     for claim_url in claim_urls():
         job = claim_job(claim_url)
         if job is None:
             continue
+        scan_generation.validate_claim(job, generation, os.environ.get("SCAN_JOB_ID") or None)
         required = ("id", "extension_id", "version", "callback_url")
         if not all(job.get(key) for key in required):
             raise RuntimeError("Scan claim response is incomplete")
@@ -44,6 +51,8 @@ def main() -> int:
         }
         if isinstance(purpose, str) and purpose in KNOWN_SCAN_PURPOSES:
             outputs["scan_purpose"] = purpose
+        if generation is not None:
+            outputs["scan_generation"] = generation
         write_outputs(outputs)
         print(f"Claimed {job['extension_id']}@{job['version']} from {claim_url}")
         return 0
@@ -53,11 +62,7 @@ def main() -> int:
 
 
 def claim_urls() -> list[str]:
-    configured = os.environ.get("SCAN_CLAIM_URLS") or os.environ.get("SCAN_CLAIM_URL", "")
-    urls = [url.strip() for url in configured.split(",") if url.strip()]
-    if not urls:
-        raise RuntimeError("SCAN_CLAIM_URLS or SCAN_CLAIM_URL is required")
-    return urls
+    return scan_generation.validate_claim_urls(scan_generation.configured_generation())
 
 
 def claim_job(
@@ -66,12 +71,22 @@ def claim_job(
     job_id: str | None = None,
     runner_suffix: str = "",
 ) -> dict[str, object] | None:
+    generation = scan_generation.configured_generation()
+    scan_generation.validate_control_endpoint(claim_url, "claim", generation)
+    if generation is not None:
+        scan_generation.require_scanner_build(generation)
+        # Even a direct claim_job caller must not bypass the exact endpoint
+        # and no-redirect transport; legacy opener behavior stays unchanged.
+        scan_generation.validate_claim_urls(generation)
+        scan_generation.install_generation_opener()
     payload = {
         "runner_id": f"{os.environ.get('SCAN_RUNNER_ID', 'github-actions')}-{runner_suffix}".rstrip("-"),
         "job_id": job_id if job_id else (os.environ.get("SCAN_JOB_ID") or None),
         "github_run_id": os.environ.get("SCAN_GITHUB_RUN_ID") or None,
         "github_sha": os.environ.get("SCAN_GITHUB_SHA") or None,
     }
+    if generation is not None:
+        payload["scan_generation"] = generation
     validate_endpoint_url(claim_url, label="scan claim URL")
     request = urllib.request.Request(
         claim_url,
@@ -85,8 +100,23 @@ def claim_job(
     )
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            return None if response.status == 204 else json.loads(response.read().decode())
+            if generation is not None:
+                scan_generation.validate_response_endpoint(response, claim_url)
+            if response.status == 204:
+                return None
+            if generation is not None and response.status != 200:
+                raise scan_generation.GenerationProtocolError("Fresh claim did not return HTTP 200 or 204.")
+            job = (scan_generation.read_control_json(response, claim_url)
+                   if generation is not None else json.loads(response.read().decode()))
+            scan_generation.validate_claim(job, generation, payload["job_id"])
+            return job
     except urllib.error.HTTPError as error:
+        if generation is not None:
+            try:
+                scan_generation.validate_response_endpoint(error, claim_url)
+            except scan_generation.GenerationProtocolError:
+                error.close()
+                raise
         if error.code == 204:
             return None
         raise RuntimeError(f"Scan claim returned HTTP {error.code} from {claim_url}") from error

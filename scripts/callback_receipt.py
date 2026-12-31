@@ -7,7 +7,13 @@ import re
 import tempfile
 from pathlib import Path
 
+try:
+    from scripts.scan_generation import valid_generation_id, unique_json_object
+except ModuleNotFoundError:  # direct script execution
+    from scan_generation import valid_generation_id, unique_json_object  # type: ignore[no-redef]
+
 RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v1"
+GENERATION_RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v2"
 KNOWN_SCAN_PURPOSES = frozenset({"public_intelligence", "benchmark", "user_request", "guest_trial", "team_badge"})
 JOB_RE = re.compile(r"^(?:candidate-)?[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
 TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
@@ -45,14 +51,19 @@ def write_callback_receipt(bundle_path: Path, job: dict[str, object], scanner_bu
     build = scanner_build.strip().lower()
     if build and not BUILD_RE.fullmatch(build):
         raise ValueError("Invalid callback receipt scanner build")
+    generation = job.get("scan_generation")
+    if "scan_generation" in job and (not valid_generation_id(generation) or not BUILD_RE.fullmatch(scanner_build)):
+        raise ValueError("Invalid callback receipt generation or scanner build")
     payload = {
-        "format": RECEIPT_FORMAT,
+        "format": GENERATION_RECEIPT_FORMAT if generation is not None else RECEIPT_FORMAT,
         "job_id": job_id,
         "scan_purpose": purpose,
         "target_platform": platform,
         "scanner_build": build or None,
         "bundle_sha256": bundle_digest(bundle_path),
     }
+    if generation is not None:
+        payload["scan_generation"] = generation
     path = receipt_path(bundle_path)
     temporary = None
     try:
@@ -71,6 +82,9 @@ def resolve_replay_contract(
     explicit_purpose: str = "",
     explicit_platform: str = "",
     prepared: bool = False,
+    scan_generation: str | None = None,
+    bundle_content: bytes | None = None,
+    scanner_build: str | None = None,
 ) -> tuple[str, str]:
     """Return original scan purpose/platform only after receipt parity.
 
@@ -86,25 +100,36 @@ def resolve_replay_contract(
     platform = explicit_platform.strip().lower()
     if platform and not TARGET_RE.fullmatch(platform):
         raise ValueError("Replay target platform is invalid")
+    if scan_generation is not None and (not valid_generation_id(scan_generation) or prepared):
+        raise ValueError("Fresh replay generation is invalid or prepared writes are unavailable")
     path = receipt_path(bundle_path)
+    if scan_generation is not None and not path.exists():
+        raise ValueError("Fresh replay requires the original generation-bound receipt")
     if path.is_symlink():
         raise ValueError("Invalid callback receipt")
     if path.exists():
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
             raise ValueError("Invalid callback receipt")
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            raw = path.read_text(encoding="utf-8")
+            payload = json.loads(raw, object_pairs_hook=unique_json_object) if scan_generation is not None else json.loads(raw)
         except (OSError, ValueError) as error:
             raise ValueError("Invalid callback receipt") from error
         keys = {"format", "job_id", "scan_purpose", "target_platform", "scanner_build", "bundle_sha256"}
+        if scan_generation is not None:
+            keys.add("scan_generation")
         if not isinstance(payload, dict) or set(payload) != keys:
-            raise ValueError("Invalid callback receipt")
+            raise ValueError("Callback receipt generation or shape is invalid")
+        if scan_generation is not None and payload.get("scan_generation") != scan_generation:
+            raise ValueError("Callback receipt does not match the selected generation")
         original_purpose = payload["scan_purpose"]
         original_platform = payload["target_platform"]
         build = payload["scanner_build"]
+        if scan_generation is not None and (not isinstance(build, str) or not BUILD_RE.fullmatch(build) or (scanner_build is not None and build != scanner_build)):
+            raise ValueError("Fresh callback receipt does not match the selected scanner build")
         digest = payload["bundle_sha256"]
         if (
-            payload["format"] != RECEIPT_FORMAT
+            payload["format"] != (GENERATION_RECEIPT_FORMAT if scan_generation is not None else RECEIPT_FORMAT)
             or payload["job_id"] != job_id
             or (original_purpose is not None and (not isinstance(original_purpose, str) or original_purpose not in KNOWN_SCAN_PURPOSES))
             or not isinstance(original_platform, str)
@@ -112,7 +137,7 @@ def resolve_replay_contract(
             or (build is not None and (not isinstance(build, str) or not BUILD_RE.fullmatch(build)))
             or not isinstance(digest, str)
             or not DIGEST_RE.fullmatch(digest)
-            or digest != bundle_digest(bundle_path)
+            or digest != (hashlib.sha256(bundle_content).hexdigest() if bundle_content is not None else bundle_digest(bundle_path))
         ):
             raise ValueError("Callback receipt does not match the exact stored bundle")
         if purpose and original_purpose and purpose != original_purpose:
@@ -124,3 +149,20 @@ def resolve_replay_contract(
     if prepared and purpose not in KNOWN_SCAN_PURPOSES:
         raise ValueError("Prepared replay requires the verified original claim scan purpose")
     return purpose, platform
+
+
+def reject_fresh_receipt_in_legacy(bundle_path: Path) -> None:
+    """Do not silently retarget an explicitly generation-bound artifact.
+
+    Old direct callback invocations did not require a receipt. Keep them
+    compatible; the canonical replay helper validates all receipts strictly.
+    """
+    path = receipt_path(bundle_path)
+    try:
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 4096:
+            return
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(payload, dict) and ("scan_generation" in payload or payload.get("format") == GENERATION_RECEIPT_FORMAT):
+        raise ValueError("A generation-bound callback receipt cannot be replayed in legacy mode")

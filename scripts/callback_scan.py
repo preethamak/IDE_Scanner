@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import gzip
+import io
 import json
 import math
 import os
@@ -12,12 +13,16 @@ import time
 import urllib.request
 import urllib.error
 import re
+import zlib
 from pathlib import Path
 from urllib.parse import urlsplit
 
 try:
+    from scripts import scan_generation, callback_receipt
     from scripts.secure_http import install_secure_opener, validate_endpoint_url
 except ModuleNotFoundError:  # Direct `python scripts/callback_scan.py` execution.
+    import scan_generation  # type: ignore[no-redef]
+    import callback_receipt  # type: ignore[no-redef]
     from secure_http import install_secure_opener, validate_endpoint_url  # type: ignore[no-redef]
 
 MAX_CALLBACK_ERROR_BYTES = 2000
@@ -126,17 +131,45 @@ def storage_deferral(status: int, raw: bytes, retry_after: str | None) -> Callba
 
 
 def main(argv: list[str] | None = None) -> int:
+    generation = scan_generation.configured_generation()
+    if generation is not None:
+        scan_generation.validate_control_endpoint(os.environ.get("SCAN_CALLBACK_URL", ""), "callback", generation)
     argv = sys.argv[1:] if argv is None else argv
     bundle_path = Path(argv[0]) if argv else None
     target_platform = os.environ.get("SCAN_TARGET_PLATFORM", "").strip().lower()
     if target_platform and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", target_platform):
         raise RuntimeError("target platform is invalid")
     value = {"job_id": os.environ["SCAN_JOB_ID"], "target_platform": target_platform or None}
-    if bundle_path and bundle_path.exists():
+    bundle_content: bytes | None = None
+    if generation is not None:
+        if not scan_generation.JOB_RE.fullmatch(value["job_id"]):
+            raise scan_generation.GenerationProtocolError("Fresh callback job identity is invalid.")
+        value["scan_generation"] = generation
+        if bundle_path is not None:
+            if not bundle_path.is_file() or bundle_path.is_symlink() or bundle_path.stat().st_size > MAX_DECODED_CALLBACK_BYTES:
+                raise scan_generation.GenerationProtocolError("Fresh callback bundle is missing or invalid.")
+            try:
+                with bundle_path.open("rb") as stream:
+                    bundle_content = stream.read(MAX_DECODED_CALLBACK_BYTES + 1)
+                if len(bundle_content) > MAX_DECODED_CALLBACK_BYTES:
+                    raise ValueError("oversize bundle")
+                _, platform = callback_receipt.resolve_replay_contract(
+                    bundle_path, value["job_id"], os.environ.get("SCAN_PURPOSE", ""), target_platform,
+                    scan_generation=generation, bundle_content=bundle_content,
+                    scanner_build=scan_generation.replay_build_context(),
+                )
+            except (OSError, ValueError) as error:
+                raise scan_generation.GenerationProtocolError("Fresh callback requires the exact generation-bound receipt.") from error
+            value["target_platform"] = platform or None
+    elif bundle_path and bundle_path.exists():
+        # A known fresh artifact cannot be silently sent by the old direct
+        # CLI. Legacy artifacts/receipts retain their original path.
+        callback_receipt.reject_fresh_receipt_in_legacy(bundle_path)
+    if bundle_content is not None or (bundle_path and bundle_path.exists()):
         prepare_enabled = os.environ.get("SCAN_PREPARE_REPORT_OBJECTS") == "1"
         if prepare_enabled and bundle_path.stat().st_size > MAX_DECODED_CALLBACK_BYTES:
             raise RuntimeError("Prepared report bundle exceeds callback bound")
-        value["bundle"] = json.loads(bundle_path.read_text(encoding="utf-8"))
+        value["bundle"] = json.loads(bundle_content) if bundle_content is not None else json.loads(bundle_path.read_text(encoding="utf-8"))
         if prepare_enabled:
             purpose = os.environ.get("SCAN_PURPOSE", "")
             if purpose not in KNOWN_SCAN_PURPOSES:
@@ -145,24 +178,119 @@ def main(argv: list[str] | None = None) -> int:
     else:
         value["error"] = os.environ.get("SCAN_ERROR", "Deep Scan workflow failed before producing a report.")
     payload = encoded_payload(value)
-    print(submit_callback(payload))
+    result = submit_callback(payload, expected_generation=generation) if generation is not None else submit_callback(payload)
+    if generation is not None:
+        result = fresh_callback_receipt(result, "bundle" in value)
+    print(result)
     return 0
 
 
-def submit_callback(payload: bytes) -> str:
+def fresh_callback_receipt(raw: str, has_bundle: bool) -> str:
+    try:
+        receipt = json.loads(raw)
+    except (TypeError, ValueError):
+        raise scan_generation.GenerationProtocolError("Fresh callback did not return a valid receipt.") from None
+    if not isinstance(receipt, dict):
+        raise scan_generation.GenerationProtocolError("Fresh callback did not return a valid receipt.")
+    scan_id = receipt.get("scan_id")
+    valid_scan = isinstance(scan_id, str) and scan_generation.GENERATION_RE.fullmatch(scan_id)
+    if has_bundle and valid_scan and set(receipt) == {"scan_id"}:
+        return json.dumps({"scan_id": scan_id})
+    if not has_bundle and receipt == {"status": "failed"}:
+        return json.dumps({"status": "failed"})
+    if not has_bundle and valid_scan and receipt.get("status") == "complete" and set(receipt) == {"status", "scan_id"}:
+        return json.dumps({"status": "complete", "scan_id": scan_id})
+    raise scan_generation.GenerationProtocolError("Fresh callback did not return a verified result receipt.")
+
+
+def validate_fresh_callback_payload(payload: bytes, generation: str) -> None:
+    # The direct transport helper can also be called by replay clients.
+    # Preserve the exact signed bytes, but refuse a missing/stale identity
+    # before passing any report data to urllib.
+    try:
+        if len(payload) > MAX_CALLBACK_BYTES:
+            raise ValueError("oversize")
+        with gzip.GzipFile(fileobj=io.BytesIO(payload)) as stream:
+            raw = stream.read(MAX_DECODED_CALLBACK_BYTES + 1)
+        if len(raw) > MAX_DECODED_CALLBACK_BYTES:
+            raise ValueError("oversize")
+        value = json.loads(raw, object_pairs_hook=scan_generation.unique_json_object, parse_constant=reject_json_constant, parse_float=finite_json_float)
+        scan_generation.verify_generation_echo(value, generation)
+        if (
+            not isinstance(value, dict)
+            or value.get("job_id") != os.environ.get("SCAN_JOB_ID")
+            or not scan_generation.JOB_RE.fullmatch(str(value.get("job_id") or ""))
+            or ("error" in value) == ("bundle" in value)
+            or ("error" in value and not isinstance(value["error"], str))
+            or ("bundle" in value and not isinstance(value["bundle"], dict))
+            or "prepared_report_objects" in value
+        ):
+            raise ValueError("wrong callback contract")
+    except (OSError, EOFError, ValueError, TypeError, RecursionError, zlib.error) as error:
+        raise scan_generation.GenerationProtocolError("Fresh signed callback payload does not match the selected generation.") from error
+
+
+def reject_fresh_callback_in_legacy(payload: bytes) -> None:
+    """A direct transport caller must not forward a known fresh envelope.
+
+    Check the normal gzip wire format within the receiver's existing bounds.
+    Legacy opaque/malformed payloads retain their old error handling; a valid
+    JSON object with a generation field is never a legacy callback.
+    """
+    if not payload.startswith(b"\x1f\x8b"):
+        return
+    if len(payload) > MAX_CALLBACK_BYTES:
+        raise RuntimeError("Callback exceeds compressed transport bound")
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(payload)) as stream:
+            raw = stream.read(MAX_DECODED_CALLBACK_BYTES + 1)
+    except (OSError, EOFError, zlib.error):
+        return
+    if len(raw) > MAX_DECODED_CALLBACK_BYTES:
+        raise RuntimeError("Callback exceeds decoded transport bound")
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return
+    scan_generation.verify_generation_echo(value, None)
+
+
+def submit_callback(payload: bytes, *, expected_generation: str | None = None) -> str:
+    generation = scan_generation.configured_generation()
+    if expected_generation is not None and generation != expected_generation:
+        raise scan_generation.GenerationProtocolError("Fresh callback mode changed before submission.")
     configured_url = os.environ["SCAN_CALLBACK_URL"]
+    scan_generation.validate_control_endpoint(configured_url, "callback", generation)
     validate_endpoint_url(
         configured_url,
         label="scan callback URL",
         allowed_hosts_env="SCAN_INTERNAL_ALLOWED_HOSTS",
     )
-    install_secure_opener()
+    if generation is None:
+        reject_fresh_callback_in_legacy(payload)
+        install_secure_opener()
+    else:
+        validate_fresh_callback_payload(payload, generation)
+        scan_generation.install_generation_opener()
     last_error: BaseException | None = None
     for attempt in range(CALLBACK_ATTEMPTS):
         try:
-            with urllib.request.urlopen(signed_request(payload), timeout=60) as response:
+            request = signed_request(payload, configured_url) if generation is not None else signed_request(payload)
+            with urllib.request.urlopen(request, timeout=60) as response:
+                if generation is not None:
+                    if response.status != 200:
+                        raise scan_generation.GenerationProtocolError("Fresh callback did not return HTTP 200.")
+                    return json.dumps(scan_generation.read_control_json(response, configured_url))
                 return response.read().decode()
         except urllib.error.HTTPError as error:
+            if generation is not None:
+                try:
+                    scan_generation.validate_response_endpoint(error, configured_url)
+                    if error.code in (404, 409):
+                        raise scan_generation.GenerationProtocolError("Fresh callback was rejected by the selected generation.")
+                except scan_generation.GenerationProtocolError:
+                    error.close()
+                    raise
             try:
                 raw = error.read(MAX_CALLBACK_ERROR_BYTES + 1)
                 retry_after = error.headers.get("Retry-After") if error.headers else None
@@ -173,11 +301,13 @@ def submit_callback(payload: bytes) -> str:
             if deferred is not None:
                 raise deferred from None
             detail = raw[:MAX_CALLBACK_ERROR_BYTES].decode("utf-8", errors="replace")
-            last_error = RuntimeError(f"Scan callback returned HTTP {error.code}: {detail}")
+            last_error = RuntimeError(f"Fresh callback returned HTTP {error.code}.") if generation is not None else RuntimeError(f"Scan callback returned HTTP {error.code}: {detail}")
             if not is_retryable_http_error(error.code, detail):
+                if generation is not None:
+                    raise last_error from None
                 raise last_error from error
         except (urllib.error.URLError, TimeoutError) as error:
-            last_error = error
+            last_error = RuntimeError("Fresh callback transport failed.") if generation is not None else error
         if attempt < CALLBACK_ATTEMPTS - 1:
             time.sleep(CALLBACK_RETRY_DELAYS_SECONDS[attempt])
     raise RuntimeError(f"Scan callback failed after {CALLBACK_ATTEMPTS} attempts: {last_error}") from last_error
@@ -222,18 +352,25 @@ def prepare_report_objects(bundle: object, purpose: str) -> dict[str, object]:
 
 def encoded_payload(value: dict[str, object]) -> bytes:
     prepared = "prepared_report_objects" in value
-    raw = json.dumps(value, separators=(",", ":"), allow_nan=not prepared).encode()
-    if prepared and len(raw) > MAX_DECODED_CALLBACK_BYTES:
-        raise RuntimeError("Prepared callback exceeds decoded transport bound")
+    fresh = "scan_generation" in value
+    raw = json.dumps(value, separators=(",", ":"), allow_nan=not (prepared or fresh)).encode()
+    if (prepared or fresh) and len(raw) > MAX_DECODED_CALLBACK_BYTES:
+        raise RuntimeError(("Prepared" if prepared else "Fresh") + " callback exceeds decoded transport bound")
     payload = gzip.compress(raw, compresslevel=9)
-    if prepared and len(payload) > MAX_CALLBACK_BYTES:
-        raise RuntimeError("Prepared callback exceeds compressed transport bound")
+    if (prepared or fresh) and len(payload) > MAX_CALLBACK_BYTES:
+        raise RuntimeError(("Prepared" if prepared else "Fresh") + " callback exceeds compressed transport bound")
     return payload
 
 
-def signed_request(payload: bytes) -> urllib.request.Request:
+def signed_request(payload: bytes, fixed_url: str | None = None) -> urllib.request.Request:
+    endpoint = fixed_url if fixed_url is not None else os.environ["SCAN_CALLBACK_URL"]
+    if fixed_url is not None:
+        generation = scan_generation.configured_generation()
+        if generation is None:
+            raise scan_generation.GenerationProtocolError("Fresh callback mode changed before signing.")
+        scan_generation.validate_control_endpoint(endpoint, "callback", generation)
     signature = hmac.new(os.environ["SCAN_CALLBACK_SECRET"].encode(), payload, hashlib.sha256).hexdigest()
-    return urllib.request.Request(os.environ["SCAN_CALLBACK_URL"], data=payload, method="POST", headers={"Content-Type": "application/json", "Content-Encoding": "gzip", "X-IDE-Scanner-Signature": signature, "User-Agent": USER_AGENT})
+    return urllib.request.Request(endpoint, data=payload, method="POST", headers={"Content-Type": "application/json", "Content-Encoding": "gzip", "X-IDE-Scanner-Signature": signature, "User-Agent": USER_AGENT})
 
 
 if __name__ == "__main__":

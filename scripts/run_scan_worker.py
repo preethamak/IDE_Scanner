@@ -11,11 +11,12 @@ from http.client import HTTPException
 from pathlib import Path
 
 try:
-    from scripts import callback_scan, claim_scan, callback_receipt
+    from scripts import callback_scan, claim_scan, callback_receipt, scan_generation
 except ModuleNotFoundError:  # Direct `python scripts/run_scan_worker.py` execution.
     import callback_scan  # type: ignore[no-redef]
     import claim_scan  # type: ignore[no-redef]
     import callback_receipt  # type: ignore[no-redef]
+    import scan_generation  # type: ignore[no-redef]
 
 from ide_scanner.sandbox_runner import sandbox_preflight
 
@@ -26,6 +27,10 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 
 def main() -> int:
     try:
+        generation = scan_generation.configured_generation()
+        if generation is not None:
+            scan_generation.require_scanner_build(generation, worker=True)
+            scan_generation.validate_claim_urls(generation)
         require_runtime_preflight()
     except RuntimeError as error:
         print(f"Deep Scan worker not started: {error}", file=sys.stderr)
@@ -40,9 +45,12 @@ def main() -> int:
         )
     )
     artifact_root.mkdir(parents=True, exist_ok=True)
-    claim_scan.urllib.request.install_opener(
-        claim_scan.urllib.request.build_opener(urllib_redirect_handler())
-    )
+    if generation is None:
+        claim_scan.urllib.request.install_opener(
+            claim_scan.urllib.request.build_opener(urllib_redirect_handler())
+        )
+    else:
+        scan_generation.install_generation_opener()
 
     exact_job_id = os.environ.get("SCAN_JOB_ID", "").strip() or None
     enqueued_job_id = os.environ.get("SCAN_ENQUEUED_JOB_ID", "").strip() or None
@@ -55,8 +63,11 @@ def main() -> int:
         job_id = exact_job_id if index == 0 and exact_job_id else None
         if index == 0 and not job_id and enqueued_job_id:
             job_id = enqueued_job_id
-        url = claim_url()
+        url = ""
         try:
+            if scan_generation.configured_generation() != generation:
+                raise scan_generation.GenerationProtocolError("Worker scan generation changed during drain.")
+            url = claim_url()
             job = claim_with_retries(
                 url,
                 job_id=job_id,
@@ -64,6 +75,9 @@ def main() -> int:
                 retries=0 if job_id else empty_claim_retries,
                 error_retries=claim_error_retries,
             )
+        except scan_generation.GenerationProtocolError as error:
+            print(str(error), file=sys.stderr)
+            return 2
         except RuntimeError as error:
             deferred = claim_storage_deferral(url, error)
             if deferred is None:
@@ -78,6 +92,14 @@ def main() -> int:
             return 1
         if job is None:
             break
+
+        # Validate the returned mode, exact target, and callback endpoint
+        # before acquiring any artifact or entering the failure-callback path.
+        try:
+            scan_generation.validate_claim(job, generation, job_id)
+        except scan_generation.GenerationProtocolError as error:
+            print(str(error), file=sys.stderr)
+            return 2
 
         try:
             bundle_path = artifact_root / f"{safe_name(str(job['id']))}.json"
@@ -94,6 +116,9 @@ def main() -> int:
                     callback_failures += 1
             else:
                 completed += 1
+        except scan_generation.GenerationProtocolError as error:
+            print(str(error), file=sys.stderr)
+            return 2
         except callback_scan.CallbackStorageDeferred as error:
             # The signed submission was deferred, not a scanner rejection.
             # Retain the bundle/receipt and stop claiming until recovery.
@@ -106,6 +131,9 @@ def main() -> int:
             try:
                 if not report_failure(job, f"Deep Scan worker failed: {type(error).__name__}: {error}"):
                     callback_failures += 1
+            except scan_generation.GenerationProtocolError as rejected:
+                print(str(rejected), file=sys.stderr)
+                return 2
             except callback_scan.CallbackStorageDeferred as deferred:
                 # The failure callback itself was deferred by storage; don't
                 # send another terminal callback or claim another job.
@@ -134,6 +162,9 @@ def require_runtime_preflight() -> None:
 
 
 def run_scan(job: dict[str, object], bundle_path: Path, *, timeout_seconds: int = 300) -> bool:
+    generation = scan_generation.configured_generation()
+    scan_generation.require_scanner_build(generation, worker=True)
+    scan_generation.validate_claim(job, generation)
     extension_id = str(job["extension_id"])
     version = str(job["version"])
     target_platform = str(job.get("target_platform") or "").strip().lower()
@@ -173,6 +204,12 @@ def run_scan(job: dict[str, object], bundle_path: Path, *, timeout_seconds: int 
         command.extend(["--target-platform", target_platform])
 
     environment = os.environ.copy()
+    if generation is not None:
+        # The acquisition subprocess does not require control-plane secrets.
+        for key in ("SCAN_RUNNER_SECRET", "SCAN_CALLBACK_SECRET", "SCAN_GENERATION_ID",
+                    "SCAN_GENERATION_ORIGIN", "SCAN_CLAIM_URLS", "SCAN_CLAIM_URL",
+                    "SCAN_ENQUEUE_URL", "SCAN_CALLBACK_URL"):
+            environment.pop(key, None)
     environment["IDE_SCANNER_BUILD_SHA"] = os.environ.get("IDE_SCANNER_BUILD_SHA", "")
     environment["SCAN_TARGET_PLATFORM"] = target_platform
     process = subprocess.Popen(
@@ -371,6 +408,8 @@ def submit_result(
     *,
     error_message: str | None = None,
 ) -> bool:
+    generation = scan_generation.configured_generation()
+    scan_generation.validate_claim(job, generation)
     with temporary_environment(
         {
             "SCAN_JOB_ID": str(job["id"]),
@@ -384,13 +423,15 @@ def submit_result(
             if bundle_path is not None:
                 try:
                     callback_receipt.write_callback_receipt(bundle_path, job, os.environ.get("SCAN_GITHUB_SHA", ""))
-                except (OSError, ValueError):
+                except (OSError, ValueError) as error:
+                    if generation is not None:
+                        raise scan_generation.GenerationProtocolError("Fresh callback receipt could not be saved.") from error
                     # The receipt is replay evidence only. A normal callback
                     # must not fail because its optional artifact could not be saved.
                     print("Callback replay receipt could not be saved.", file=sys.stderr)
             callback_scan.main([str(bundle_path)] if bundle_path else [])
             return True
-        except callback_scan.CallbackStorageDeferred:
+        except (callback_scan.CallbackStorageDeferred, scan_generation.GenerationProtocolError):
             raise
         except Exception as error:  # noqa: BLE001 - callback status is reflected in D1 and the run summary.
             print(f"Callback failed for {job['id']}: {error}", file=sys.stderr)
@@ -398,6 +439,8 @@ def submit_result(
 
 
 def report_failure(job: dict[str, object], error_message: str) -> bool:
+    generation = scan_generation.configured_generation()
+    scan_generation.validate_claim(job, generation)
     with temporary_environment(
         {
             "SCAN_JOB_ID": str(job["id"]),
@@ -410,7 +453,7 @@ def report_failure(job: dict[str, object], error_message: str) -> bool:
         try:
             callback_scan.main([])
             return True
-        except callback_scan.CallbackStorageDeferred:
+        except (callback_scan.CallbackStorageDeferred, scan_generation.GenerationProtocolError):
             raise
         except Exception as error:  # noqa: BLE001 - preserve the original failure and continue draining.
             print(f"Failure callback failed for {job['id']}: {error}", file=sys.stderr)
@@ -418,11 +461,7 @@ def report_failure(job: dict[str, object], error_message: str) -> bool:
 
 
 def claim_url() -> str:
-    configured = os.environ.get("SCAN_CLAIM_URLS") or os.environ.get("SCAN_CLAIM_URL", "")
-    urls = [url.strip() for url in configured.split(",") if url.strip()]
-    if not urls:
-        raise RuntimeError("SCAN_CLAIM_URLS or SCAN_CLAIM_URL is required")
-    return urls[0]
+    return claim_scan.claim_urls()[0]
 
 
 def safe_name(value: str) -> str:
