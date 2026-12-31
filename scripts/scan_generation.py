@@ -24,6 +24,7 @@ JOB_RE = re.compile(r"(?:candidate-)?[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[8
 EXTENSION_RE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+")
 VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}")
 TARGET_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+BUILD_RE = re.compile(r"[0-9a-f]{40}")
 PURPOSES = frozenset({"benchmark", "public_intelligence", "user_request", "guest_trial", "team_badge"})
 MAX_CONTROL_RESPONSE_BYTES = 64 * 1024
 
@@ -51,6 +52,23 @@ def configured_generation() -> str | None:
         raise GenerationProtocolError("Prepared report writes are unavailable in the fresh scan generation.")
     assert isinstance(generation, str)  # validated above
     return generation
+
+
+def require_scanner_build(generation: str | None, *, worker: bool = False) -> None:
+    if generation is None:
+        return
+    claim_build = os.environ.get("SCAN_GITHUB_SHA", "")
+    if not BUILD_RE.fullmatch(claim_build) or (worker and os.environ.get("IDE_SCANNER_BUILD_SHA") != claim_build):
+        raise GenerationProtocolError("Fresh scanner acquisition requires matching exact lowercase claim and report build identities.")
+
+
+def replay_build_context() -> str | None:
+    # A replay may not have a current checkout/build environment. If one is
+    # supplied, it must agree with the receipt rather than silently retarget it.
+    builds = [os.environ[key] for key in ("SCAN_GITHUB_SHA", "IDE_SCANNER_BUILD_SHA") if os.environ.get(key)]
+    if any(not BUILD_RE.fullmatch(build) for build in builds) or len(set(builds)) > 1:
+        raise GenerationProtocolError("Fresh callback build context is invalid or inconsistent.")
+    return builds[0] if builds else None
 
 
 def validate_control_endpoint(url: str, operation: str, generation: str | None) -> None:
