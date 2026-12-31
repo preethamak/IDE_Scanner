@@ -26,6 +26,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.get("SCAN_TARGET_PLATFORM", ""),
         os.environ.get("SCAN_PREPARE_REPORT_OBJECTS") == "1",
         scan_generation=generation,
+        scanner_build=scan_generation.replay_build_context() if generation is not None else None,
     )
     saved = {name: os.environ.get(name) for name in ("SCAN_PURPOSE", "SCAN_TARGET_PLATFORM")}
     try:
