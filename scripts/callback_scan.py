@@ -13,6 +13,7 @@ import time
 import urllib.request
 import urllib.error
 import re
+import zlib
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -155,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
                 _, platform = callback_receipt.resolve_replay_contract(
                     bundle_path, value["job_id"], os.environ.get("SCAN_PURPOSE", ""), target_platform,
                     scan_generation=generation, bundle_content=bundle_content,
+                    scanner_build=scan_generation.replay_build_context(),
                 )
             except (OSError, ValueError) as error:
                 raise scan_generation.GenerationProtocolError("Fresh callback requires the exact generation-bound receipt.") from error
@@ -224,8 +226,33 @@ def validate_fresh_callback_payload(payload: bytes, generation: str) -> None:
             or "prepared_report_objects" in value
         ):
             raise ValueError("wrong callback contract")
-    except (OSError, EOFError, ValueError, TypeError, RecursionError) as error:
+    except (OSError, EOFError, ValueError, TypeError, RecursionError, zlib.error) as error:
         raise scan_generation.GenerationProtocolError("Fresh signed callback payload does not match the selected generation.") from error
+
+
+def reject_fresh_callback_in_legacy(payload: bytes) -> None:
+    """A direct transport caller must not forward a known fresh envelope.
+
+    Check the normal gzip wire format within the receiver's existing bounds.
+    Legacy opaque/malformed payloads retain their old error handling; a valid
+    JSON object with a generation field is never a legacy callback.
+    """
+    if not payload.startswith(b"\x1f\x8b"):
+        return
+    if len(payload) > MAX_CALLBACK_BYTES:
+        raise RuntimeError("Callback exceeds compressed transport bound")
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(payload)) as stream:
+            raw = stream.read(MAX_DECODED_CALLBACK_BYTES + 1)
+    except (OSError, EOFError, zlib.error):
+        return
+    if len(raw) > MAX_DECODED_CALLBACK_BYTES:
+        raise RuntimeError("Callback exceeds decoded transport bound")
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return
+    scan_generation.verify_generation_echo(value, None)
 
 
 def submit_callback(payload: bytes, *, expected_generation: str | None = None) -> str:
@@ -240,6 +267,7 @@ def submit_callback(payload: bytes, *, expected_generation: str | None = None) -
         allowed_hosts_env="SCAN_INTERNAL_ALLOWED_HOSTS",
     )
     if generation is None:
+        reject_fresh_callback_in_legacy(payload)
         install_secure_opener()
     else:
         validate_fresh_callback_payload(payload, generation)
