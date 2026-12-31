@@ -212,13 +212,15 @@ def validate_fresh_callback_payload(payload: bytes, generation: str) -> None:
             raw = stream.read(MAX_DECODED_CALLBACK_BYTES + 1)
         if len(raw) > MAX_DECODED_CALLBACK_BYTES:
             raise ValueError("oversize")
-        value = json.loads(raw, object_pairs_hook=scan_generation.unique_json_object)
+        value = json.loads(raw, object_pairs_hook=scan_generation.unique_json_object, parse_constant=reject_json_constant, parse_float=finite_json_float)
         scan_generation.verify_generation_echo(value, generation)
         if (
             not isinstance(value, dict)
             or value.get("job_id") != os.environ.get("SCAN_JOB_ID")
             or not scan_generation.JOB_RE.fullmatch(str(value.get("job_id") or ""))
             or ("error" in value) == ("bundle" in value)
+            or ("error" in value and not isinstance(value["error"], str))
+            or ("bundle" in value and not isinstance(value["bundle"], dict))
             or "prepared_report_objects" in value
         ):
             raise ValueError("wrong callback contract")
@@ -271,11 +273,13 @@ def submit_callback(payload: bytes, *, expected_generation: str | None = None) -
             if deferred is not None:
                 raise deferred from None
             detail = raw[:MAX_CALLBACK_ERROR_BYTES].decode("utf-8", errors="replace")
-            last_error = RuntimeError(f"Scan callback returned HTTP {error.code}: {detail}")
+            last_error = RuntimeError(f"Fresh callback returned HTTP {error.code}.") if generation is not None else RuntimeError(f"Scan callback returned HTTP {error.code}: {detail}")
             if not is_retryable_http_error(error.code, detail):
+                if generation is not None:
+                    raise last_error from None
                 raise last_error from error
         except (urllib.error.URLError, TimeoutError) as error:
-            last_error = error
+            last_error = RuntimeError("Fresh callback transport failed.") if generation is not None else error
         if attempt < CALLBACK_ATTEMPTS - 1:
             time.sleep(CALLBACK_RETRY_DELAYS_SECONDS[attempt])
     raise RuntimeError(f"Scan callback failed after {CALLBACK_ATTEMPTS} attempts: {last_error}") from last_error
