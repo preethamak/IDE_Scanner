@@ -33,7 +33,12 @@ same origin. The existing production workflow still targets
 A staging endpoint or explicit returned generation is rejected in legacy mode.
 Scanner prepared object mode remains incompatible with fresh staging, matching
 the receiver's guard. The generation is not embedded in an artifact identifier
-or inferred from a prior job.
+or inferred from a prior job. Fresh enqueue is restricted to Marketplace
+requests; the receiver's job/claim contract still lacks a registry identity
+receipt. This is not provider-bound acquisition or Open VSX correctness proof.
+Only independently verified synthetic/curated Marketplace fixtures could be
+considered in a later authorized rehearsal. A provider-aware claim, acquisition
+and exact artifact contract is still required before broader intake.
 
 ## Exact request/response and replay boundaries
 
@@ -43,7 +48,10 @@ generation; canonical enqueue also binds the one returned job identity,
 extension, version and purpose. Claim validates the exact selected job (when
 specified), artifact identity, purpose/platform and exact staging callback
 before exposing outputs or invoking acquisition. The worker repeats the
-generation/endpoint boundary outside the failure-callback branch; a mismatched
+generation/endpoint boundary outside the failure-callback branch, and requires
+exact lowercase claim and report build environment SHAs to agree. That is not
+proof of the actual checkout: the release pin/HEAD/holdout gate remains separate.
+A mismatched
 claim cannot lead to an artifact download or a failure callback. The fresh
 acquisition subprocess does not inherit the worker's control-plane credentials
 or generation/route variables.
@@ -61,6 +69,8 @@ receipt is not an authorization token. The sender checks the digest against the
 same bounded bytes it places in the callback. Legacy receipt v1 and older
 omitted receipts cannot be promoted to a fresh generation; fresh receipt v2
 cannot be replayed through the legacy helper or known legacy direct callback.
+The low-level legacy sender also performs a bounded gzip preflight, rejecting
+any known valid JSON envelope with an explicit generation field before sending.
 A changed UUID or modified bundle is rejected before the signed request.
 An omitted/deleted sidecar cannot be reconstructed from historical bytes.
 Only the checked replay helper should be used for a later independently
