@@ -74,6 +74,7 @@ def claim_job(
     generation = scan_generation.configured_generation()
     scan_generation.validate_control_endpoint(claim_url, "claim", generation)
     if generation is not None:
+        scan_generation.require_scanner_build(generation)
         # Even a direct claim_job caller must not bypass the exact endpoint
         # and no-redirect transport; legacy opener behavior stays unchanged.
         scan_generation.validate_claim_urls(generation)
