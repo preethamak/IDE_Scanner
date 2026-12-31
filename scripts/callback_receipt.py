@@ -52,8 +52,8 @@ def write_callback_receipt(bundle_path: Path, job: dict[str, object], scanner_bu
     if build and not BUILD_RE.fullmatch(build):
         raise ValueError("Invalid callback receipt scanner build")
     generation = job.get("scan_generation")
-    if "scan_generation" in job and not valid_generation_id(generation):
-        raise ValueError("Invalid callback receipt generation")
+    if "scan_generation" in job and (not valid_generation_id(generation) or not BUILD_RE.fullmatch(scanner_build)):
+        raise ValueError("Invalid callback receipt generation or scanner build")
     payload = {
         "format": GENERATION_RECEIPT_FORMAT if generation is not None else RECEIPT_FORMAT,
         "job_id": job_id,
@@ -84,6 +84,7 @@ def resolve_replay_contract(
     prepared: bool = False,
     scan_generation: str | None = None,
     bundle_content: bytes | None = None,
+    scanner_build: str | None = None,
 ) -> tuple[str, str]:
     """Return original scan purpose/platform only after receipt parity.
 
@@ -124,6 +125,8 @@ def resolve_replay_contract(
         original_purpose = payload["scan_purpose"]
         original_platform = payload["target_platform"]
         build = payload["scanner_build"]
+        if scan_generation is not None and (not isinstance(build, str) or not BUILD_RE.fullmatch(build) or (scanner_build is not None and build != scanner_build)):
+            raise ValueError("Fresh callback receipt does not match the selected scanner build")
         digest = payload["bundle_sha256"]
         if (
             payload["format"] != (GENERATION_RECEIPT_FORMAT if scan_generation is not None else RECEIPT_FORMAT)
