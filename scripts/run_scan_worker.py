@@ -29,6 +29,7 @@ def main() -> int:
     try:
         generation = scan_generation.configured_generation()
         if generation is not None:
+            scan_generation.require_scanner_build(generation, worker=True)
             scan_generation.validate_claim_urls(generation)
         require_runtime_preflight()
     except RuntimeError as error:
@@ -162,8 +163,8 @@ def require_runtime_preflight() -> None:
 
 def run_scan(job: dict[str, object], bundle_path: Path, *, timeout_seconds: int = 300) -> bool:
     generation = scan_generation.configured_generation()
-    if generation is not None:
-        scan_generation.validate_claim(job, generation)
+    scan_generation.require_scanner_build(generation, worker=True)
+    scan_generation.validate_claim(job, generation)
     extension_id = str(job["extension_id"])
     version = str(job["version"])
     target_platform = str(job.get("target_platform") or "").strip().lower()
