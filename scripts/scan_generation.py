@@ -205,10 +205,12 @@ def validate_claim(job: object, generation: str | None, expected_job_id: str | N
     if (
         not isinstance(job_id, str) or not JOB_RE.fullmatch(job_id)
         or (expected_job_id is not None and job_id != expected_job_id)
-        or not isinstance(extension, str) or not EXTENSION_RE.fullmatch(extension)
+        or not isinstance(extension, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*\.[a-z0-9][a-z0-9_.-]*", extension)
         or not isinstance(version, str) or not VERSION_RE.fullmatch(version)
         or not isinstance(purpose, str) or purpose not in PURPOSES
-        or not isinstance(platform, str) or (platform and not TARGET_RE.fullmatch(platform))
+        or not isinstance(platform, str) or not TARGET_RE.fullmatch(platform)
+        or job.get("registry") not in ("vs-marketplace", "openvsx")
+        or (job.get("registry") == "openvsx" and platform != "universal")
         or not isinstance(job.get("callback_url"), str)
     ):
         raise GenerationProtocolError("Fresh scan claim identity is missing or invalid.")
