@@ -223,7 +223,7 @@ def reject_fresh_receipt_in_legacy(bundle_path: Path) -> None:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    if isinstance(payload, dict) and ("scan_generation" in payload or payload.get("format") in (GENERATION_RECEIPT_FORMAT, OLD_GENERATION_RECEIPT_FORMAT, "abscissa-scanner-callback-receipt-v3") or "scan_attempt" in payload):
+    if isinstance(payload, dict) and ("scan_generation" in payload or payload.get("format") in (GENERATION_RECEIPT_FORMAT, OLD_GENERATION_RECEIPT_FORMAT, "abscissa-scanner-callback-receipt-v3") or "scan_attempt" in payload or "provider_request" in payload):
         raise ValueError("A generation-bound callback receipt cannot be replayed in legacy mode")
 
 
