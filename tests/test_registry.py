@@ -60,7 +60,7 @@ class RegistryTests(unittest.TestCase):
         }
         observed = {}
         def download(url, handle, **kwargs):
-            handle.write(b"PK\\x03\\x04synthetic")
+            handle.write(bytes([80, 75, 3, 4]) + b"synthetic")
         with tempfile.TemporaryDirectory() as temp, patch(
             "ide_scanner.registry._fetch_marketplace_metadata", return_value=(exact, None)
         ) as marketplace, patch("ide_scanner.registry._fetch_openvsx_metadata") as openvsx, patch(
@@ -68,7 +68,7 @@ class RegistryTests(unittest.TestCase):
         ) as fetch:
             path = download_marketplace_vsix("publisher.name", "1.2.3", "linux-x64", temp,
                                              registry_out=observed, exact_registry="vs-marketplace")
-            self.assertEqual(path.read_bytes(), b"PK\\x03\\x04synthetic")
+            self.assertEqual(path.read_bytes(), bytes([80, 75, 3, 4]) + b"synthetic")
             self.assertEqual(observed["registry"], "vs-marketplace")
             self.assertEqual(observed["target_platform"], "linux-x64")
             self.assertEqual(observed["integrity_metadata_matches_artifact"], "false")
@@ -81,7 +81,7 @@ class RegistryTests(unittest.TestCase):
         observed = {}
         raw = {**OPENVSX_EXTENSION}
         def download(url, handle, **kwargs):
-            handle.write(b"PK\\x03\\x04synthetic")
+            handle.write(bytes([80, 75, 3, 4]) + b"synthetic")
         with tempfile.TemporaryDirectory() as temp, patch(
             "ide_scanner.registry._http_get_text", return_value=json.dumps(raw)
         ), patch("ide_scanner.registry._fetch_marketplace_metadata") as marketplace, patch(
@@ -89,7 +89,7 @@ class RegistryTests(unittest.TestCase):
         ) as fetch:
             path = download_marketplace_vsix("tintinweb.vscode-vyper", "0.1.0", destination_dir=temp,
                                              registry_out=observed, exact_registry="openvsx")
-            self.assertEqual(path.read_bytes(), b"PK\\x03\\x04synthetic")
+            self.assertEqual(path.read_bytes(), bytes([80, 75, 3, 4]) + b"synthetic")
             self.assertEqual(observed["registry"], "openvsx")
             self.assertEqual(observed["integrity_metadata_matches_artifact"], "false")
             self.assertNotIn("sha256_verified", observed)
