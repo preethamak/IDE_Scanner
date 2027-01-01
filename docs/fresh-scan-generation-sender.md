@@ -1,7 +1,7 @@
 # Draft: staging-only scan-generation transport
 
 This is a **source-only**, disabled-by-default counterpart to the GuardRails web
-receiver [PR #238](https://github.com/preethamak/IDE_Scanner_web/pull/238).
+receiver [PR #238](https://github.com/preethamak/IDE_Scanner_web/pull/238) and its attempt fence [#242](https://github.com/preethamak/IDE_Scanner_web/pull/242).
 It is stacked on the parked scanner #81, #83, #84, #85 sequence, exact #85 head
 `8de02bbdb07a82e791a878cbfef2804c387ba200`. It is not a promoted scanner build.
 No workflow, repository variable, secret, pin, binding or hosted service is
@@ -56,27 +56,30 @@ claim cannot lead to an artifact download or a failure callback. The fresh
 acquisition subprocess does not inherit the worker's control-plane credentials
 or generation/route variables.
 
-Success and error callbacks include the generation in the existing gzip JSON
+The claim reply includes the exact four-field `scan_attempt`: positive safe integer
+`attempt_count` and `github_run_id`, canonical runner ID and lowercase build SHA.
+The scanner compares runner, run and build with the authenticated request before
+acquisition or emitting claim outputs. Success and error callbacks include the
+generation and exact attempt in the existing gzip JSON
 HMAC envelope. The sender refuses an invalid/missing/stale identity before
 transmitting, bounds decoded and compressed payload size, and accepts only the
 expected staging response shape. HTTP 404/409 or a response endpoint mismatch
 stops the worker rather than retrying/draining or sending another error
 callback. Existing typed 429/507 storage deferral semantics remain intact.
 
-Fresh successful bundles require the generation-bound receipt v2 (generation,
-original job, purpose/platform, scanner build and exact bundle digest). The
-receipt is not an authorization token. The sender checks the digest against the
-same bounded bytes it places in the callback. Legacy receipt v1 and older
-omitted receipts cannot be promoted to a fresh generation; fresh receipt v2
-cannot be replayed through the legacy helper or known legacy direct callback.
-The low-level legacy sender also performs a bounded gzip preflight, rejecting
-any known valid JSON envelope with an explicit generation field before sending.
-A changed UUID or modified bundle is rejected before the signed request.
-An omitted/deleted sidecar cannot be reconstructed from historical bytes.
-Only the checked replay helper should be used for a later independently
-authorized recovery, with verified original receipt and same staging identity.
-A failure-only callback relies on the currently validated claim and has no
-bundle receipt. This does not add same-generation attempt fencing.
+Fresh successful bundles require attempt-bound receipt v3: generation, original
+job, purpose/platform, scanner build, attempt, exact bundle digest and exact
+compressed callback digest. The worker saves the compressed callback beside the
+bundle before transport and uses a per-attempt artifact name. Replays use the
+captured bytes, never recompression. Missing, changed or v1/v2 receipts cannot
+be promoted to fresh mode; fresh receipts/envelopes are rejected in legacy mode.
+The receipt is not an authorization token. Receiver verification of the current
+running attempt and its atomic terminal receipt remains authoritative.
+
+Failure callbacks require the current exact claim attempt. Bounded in-process
+retries re-sign the same captured gzip bytes, but there is no durable cross-process
+failure-only replay path in this draft. Unknown callback outcomes stop the fresh
+worker, without sending a different terminal callback or draining more jobs.
 
 ## Verification and remaining gates
 
