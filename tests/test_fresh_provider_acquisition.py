@@ -13,11 +13,37 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ide_scanner.scanner import scan_marketplace_extension
-from scripts import callback_receipt, run_scan_worker
-from tests.test_scan_generation import environment, claimed, Response, ENDPOINTS, SCAN, WORKER_ATTEMPT
+from scripts import run_scan_worker, scan_generation
+from ide_scanner import cli
+from io import BytesIO
+
+ENDPOINTS = scan_generation.ENDPOINTS
+GEN = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+JOB = '550e8400-e29b-41d4-a716-446655440000'
+SCAN = '750e8400-e29b-41d4-a716-446655440000'
+WORKER_ATTEMPT = {'attempt_count':1, 'runner_id':'github-actions-0','github_run_id':7,'scanner_build':'a'*40}
+
+def environment(**updates):
+    return {'SCAN_GENERATION_ORIGIN':scan_generation.STAGING_ORIGIN,'SCAN_GENERATION_ID':GEN,'SCAN_INTERNAL_ALLOWED_HOSTS':scan_generation.STAGING_HOST,'SCAN_CLAIM_URLS':ENDPOINTS['claim'],'SCAN_CALLBACK_URL':ENDPOINTS['callback'],'SCAN_RUNNER_SECRET':'fixture-runner-not-real','SCAN_CALLBACK_SECRET':'fixture-signature-not-real','SCAN_GITHUB_SHA':'a'*40,'SCAN_GITHUB_RUN_ID':'7','IDE_SCANNER_BUILD_SHA':'a'*40,'SCAN_JOB_ID':JOB,'SCAN_JOBS_PER_WORKER':'1',**updates}
+
+def claimed(**updates):
+    return {'id':JOB,'extension_id':'publisher.extension','version':'1.0.0','scan_purpose':'public_intelligence','scan_generation':GEN,'callback_url':ENDPOINTS['callback'],**updates}
+
+class Response(BytesIO):
+    status = 200
+    def __init__(self, endpoint, payload):
+        super().__init__(json.dumps(payload).encode()); self.endpoint=endpoint
+    def geturl(self): return self.endpoint
 
 
 class FreshProviderTests(unittest.TestCase):
+    def test_cli_wires_exact_registry_to_scan_request(self):
+        with patch.object(cli, "scan_targets", side_effect=RuntimeError("stop at acquisition")) as scan:
+            with self.assertRaisesRegex(RuntimeError, "stop at acquisition"):
+                cli.main(["scan","--extension-id","publisher.extension","--version","1.0.0","--exact-registry","openvsx"])
+            self.assertEqual(scan.call_args.kwargs["marketplace_exact_registry"], "openvsx")
+            self.assertEqual(scan.call_args.kwargs["marketplace_scan_ids"], ["publisher.extension"])
+
     def test_exact_downloader_is_called_and_manifest_scanned_without_provenance_claim(self):
         for registry, platform, slot in (("vs-marketplace", "linux-x64", "linux-x64"), ("openvsx", None, "universal")):
             with self.subTest(registry=registry), tempfile.TemporaryDirectory() as temp:
