@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +15,20 @@ def policy_gate():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+FIXTURE_EXPIRY = datetime(2027, 1, 1, tzinfo=UTC)
+
+
+def fixed_policy_clock(gate, instant):
+    """Only freeze the policy module's test clock, never the expiry logic."""
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return instant.replace(tzinfo=None)
+            return instant.astimezone(tz)
+    return patch.object(gate, "datetime", FixedDatetime)
 
 
 class PolicyGateTests(unittest.TestCase):
@@ -32,17 +47,32 @@ class PolicyGateTests(unittest.TestCase):
         outcome, _ = gate._policy_outcome("publisher.extension", "a" * 64, "1.0.0", "review", {}, {})
         self.assertEqual(outcome, "fail")
         approval = {"publisher.extension": {"sha256": "a" * 64, "version": "1.0.0", "expires_at": "2027-01-01T00:00:00Z", "reason": "Security review"}}
-        outcome, _ = gate._policy_outcome("publisher.extension", "a" * 64, "1.0.0", "review", approval, {})
-        self.assertEqual(outcome, "pass")
+        with fixed_policy_clock(gate, FIXTURE_EXPIRY - timedelta(microseconds=1)):
+            outcome, _ = gate._policy_outcome("publisher.extension", "a" * 64, "1.0.0", "review", approval, {})
+            self.assertEqual(outcome, "pass")
 
     def test_block_override_is_explicit(self) -> None:
         gate = policy_gate()
         approval = {"publisher.extension": {"sha256": "a" * 64, "version": "1.0.0", "expires_at": "2027-01-01T00:00:00Z", "reason": "Security review"}}
-        outcome, _ = gate._policy_outcome("publisher.extension", "a" * 64, "1.0.0", "block", approval, {})
-        self.assertEqual(outcome, "fail")
-        approval["publisher.extension"]["allow_block_override"] = True
-        outcome, _ = gate._policy_outcome("publisher.extension", "a" * 64, "1.0.0", "block", approval, {})
-        self.assertEqual(outcome, "pass")
+        with fixed_policy_clock(gate, FIXTURE_EXPIRY - timedelta(microseconds=1)):
+            outcome, _ = gate._policy_outcome("publisher.extension", "a" * 64, "1.0.0", "block", approval, {})
+            self.assertEqual(outcome, "fail")
+            approval["publisher.extension"]["allow_block_override"] = True
+            outcome, _ = gate._policy_outcome("publisher.extension", "a" * 64, "1.0.0", "block", approval, {})
+            self.assertEqual(outcome, "pass")
+
+    def test_active_approval_expires_at_exact_boundary(self) -> None:
+        gate = policy_gate()
+        approval = {"publisher.extension": {"sha256": "a" * 64, "version": "1.0.0",
+                    "expires_at": "2027-01-01T00:00:00Z", "reason": "Security review",
+                    "allow_block_override": True}}
+        for decision in ("review", "block"):
+            for offset, expected in ((-1, "pass"), (0, "fail"), (1, "fail")):
+                with self.subTest(decision=decision, offset=offset), fixed_policy_clock(gate, FIXTURE_EXPIRY + timedelta(microseconds=offset)):
+                    outcome, reason = gate._policy_outcome("publisher.extension", "a" * 64, "1.0.0", decision, approval, {})
+                    self.assertEqual(outcome, expected)
+                    if expected == "fail":
+                        self.assertIn("expired", reason)
 
     def test_review_approval_needs_expiry_and_reason(self) -> None:
         gate = policy_gate()
