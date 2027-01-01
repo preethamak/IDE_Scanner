@@ -1435,6 +1435,8 @@ def scan_marketplace_extension(
     recorded as policy-gated/not-applicable instead of being forced through a
     meaningless default entrypoint.
     """
+    if exact_registry is not None and (not isinstance(identifier, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*\.[a-z0-9][a-z0-9_.-]*", identifier)):
+        return _marketplace_error_extension(identifier, "Exact registry requires a canonical lower-case extension ID.")
     try:
         resolved_id = parse_marketplace_reference(identifier)
     except MarketplaceDownloadError as exc:
@@ -1566,9 +1568,13 @@ def scan_marketplace_extension(
         "registry": report.source,
         "artifact_origin": f"{report.source}_original" if exact_registry is None else "archive_artifact",
         "original_registry_artifact": exact_registry is None,
-        "target_platform": registry_source.get("target_platform", target_platform or "") if exact_registry != "openvsx" else "universal",
+        "target_platform": registry_source.get("target_platform", target_platform or ""),
         "preserved": stored is not None,
     })
+    if exact_registry is not None:
+        # Requested logical slot is routing context, not platform-byte evidence.
+        report.artifact_identity["requested_registry"] = exact_registry
+        report.artifact_identity["requested_target_platform"] = "universal" if exact_registry == "openvsx" else target_platform or ""
     report.artifact_inventory["artifact_origin"] = f"{report.source}_original" if exact_registry is None else "archive_artifact"
     _apply_marketplace_integrity(report, registry_source)
     if stored is not None:
