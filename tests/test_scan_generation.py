@@ -332,6 +332,15 @@ class GenerationTransportTests(unittest.TestCase):
             with self.assertRaises(scan_generation.GenerationProtocolError):
                 callback_scan.submit_callback(gzip.compress(json.dumps({"job_id": JOB, "scan_attempt": None, "error": "fixture"}).encode()))
             open_url.assert_not_called()
+        with patch.dict(os.environ, env, clear=True), patch("urllib.request.urlopen") as open_url:
+            with self.assertRaises(scan_generation.GenerationProtocolError):
+                callback_scan.submit_callback(gzip.compress(json.dumps({"job_id": JOB, "provider_request": None, "error": "fixture"}).encode()))
+            open_url.assert_not_called()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "bundle.json"; path.write_text("{}")
+            callback_receipt.receipt_path(path).write_text(json.dumps({"provider_request": None}))
+            with self.assertRaises(ValueError):
+                callback_receipt.reject_fresh_receipt_in_legacy(path)
         # Omitted-field, valid legacy bytes still sign and send unchanged.
         payload = gzip.compress(json.dumps({"job_id": JOB, "error": "fixture"}).encode())
         with patch.dict(os.environ, env, clear=True), patch(
