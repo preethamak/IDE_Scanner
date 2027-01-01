@@ -79,15 +79,15 @@ IMPERSONATION_TARGETS = (
 )
 
 
-def enrich_registry(extensions: list[Any], online: bool = False) -> dict[str, Any]:
+def enrich_registry(extensions: list[Any], online: bool = False, *, exact_registry: str | None = None) -> dict[str, Any]:
     if not online:
         return {"enabled": False, "findings": [], "errors": []}
 
     errors: list[dict[str, str]] = []
     # A qualified Open VSX acquisition is not the similarly named Marketplace listing.
     # Keep existing enrichment for all legacy callers; do not apply cross-provider reputation.
-    marketplace_extensions = [extension for extension in extensions if getattr(extension, "artifact_identity", {}).get("requested_registry") != "openvsx"]
-    qualified_openvsx = len(marketplace_extensions) != len(extensions)
+    qualified_openvsx = exact_registry == "openvsx"
+    marketplace_extensions = [] if qualified_openvsx else extensions
     if qualified_openvsx:
         errors.append({"source": "openvsx-reputation", "message": "Provider-qualified reputation unavailable; VS Marketplace evidence not used."})
     removed, removed_error = _fetch_removed_packages() if marketplace_extensions or not qualified_openvsx else ({}, None)
@@ -107,7 +107,7 @@ def enrich_registry(extensions: list[Any], online: bool = False) -> dict[str, An
 
     findings: list[dict[str, Any]] = []
     for extension in extensions:
-        marketplace_reputation = getattr(extension, "artifact_identity", {}).get("requested_registry") != "openvsx"
+        marketplace_reputation = not qualified_openvsx
         removed_entry = removed.get(extension.extension_id.lower()) if marketplace_reputation else None
         if removed_entry:
             removed_type = str(removed_entry["type"]).strip()
