@@ -21,6 +21,8 @@ OLD = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 JOB = "550e8400-e29b-41d4-a716-446655440000"
 OTHER_JOB = "650e8400-e29b-41d4-a716-446655440000"
 SCAN = "750e8400-e29b-41d4-a716-446655440000"
+ATTEMPT = {"attempt_count": 1, "runner_id": "github-actions", "github_run_id": 7, "scanner_build": "a" * 40}
+WORKER_ATTEMPT = {**ATTEMPT, "runner_id": "github-actions-0"}
 ORIGIN = scan_generation.STAGING_ORIGIN
 ENDPOINTS = scan_generation.ENDPOINTS
 
@@ -57,6 +59,7 @@ def environment(**updates):
         "SCAN_RUNNER_SECRET": "fixture-runner-not-real",
         "SCAN_CALLBACK_SECRET": "fixture-signature-not-real",
         "SCAN_GITHUB_SHA": "a" * 40,
+        "SCAN_GITHUB_RUN_ID": "7",
         "IDE_SCANNER_BUILD_SHA": "a" * 40,
         "SCAN_EXTENSION_ID": "publisher.extension",
         "SCAN_EXTENSION_VERSION": "1.0.0",
@@ -73,7 +76,7 @@ def claimed(**updates):
     return {
         "id": JOB, "extension_id": "publisher.extension", "version": "1.0.0",
         "scan_purpose": "public_intelligence", "target_platform": "linux-x64",
-        "callback_url": ENDPOINTS["callback"], "scan_generation": GEN,
+        "callback_url": ENDPOINTS["callback"], "scan_generation": GEN, "scan_attempt": ATTEMPT,
         **updates,
     }
 
@@ -145,7 +148,11 @@ class GenerationTransportTests(unittest.TestCase):
 
     def test_stale_or_malformed_returned_claim_never_publishes_outputs(self):
         cases = [
-            Response(ENDPOINTS["claim"], {k: v for k, v in claimed().items() if k != "scan_generation"}),
+            Response(ENDPOINTS["claim"], {k: v for k, v in claimed().items() if k not in ("scan_generation", "scan_attempt")}),
+            Response(ENDPOINTS["claim"], claimed(scan_attempt=None)),
+            Response(ENDPOINTS["claim"], claimed(scan_attempt={**ATTEMPT, "attempt_count": True})),
+            Response(ENDPOINTS["claim"], claimed(scan_attempt={**ATTEMPT, "runner_id": "wrong"})),
+            Response(ENDPOINTS["claim"], claimed(scan_attempt={**ATTEMPT, "github_run_id": 8})),
             Response(ENDPOINTS["claim"], claimed(scan_generation=OLD)),
             Response(ENDPOINTS["claim"], claimed(scan_generation=None)),
             Response(ENDPOINTS["claim"], claimed(callback_url="https://abscissa.dev/api/internal/scan-results")),
@@ -207,7 +214,7 @@ class GenerationTransportTests(unittest.TestCase):
                 failure.assert_not_called()
 
     def test_failure_callback_hmac_covers_exact_generation_bytes(self):
-        with patch.dict(os.environ, environment(SCAN_ERROR="synthetic failure"), clear=True), patch(
+        with patch.dict(os.environ, environment(SCAN_ERROR="synthetic failure", SCAN_ATTEMPT_JSON=json.dumps(ATTEMPT)), clear=True), patch(
             "urllib.request.urlopen", return_value=Response(ENDPOINTS["callback"], {"status": "failed"})
         ) as open_url:
             self.assertEqual(callback_scan.main([]), 0)
@@ -220,10 +227,11 @@ class GenerationTransportTests(unittest.TestCase):
             self.assertEqual(body["scan_generation"], GEN)
             self.assertEqual(body["job_id"], JOB)
             self.assertEqual(body["error"], "synthetic failure")
+            self.assertEqual(body["scan_attempt"], ATTEMPT)
             self.assertNotIn("bundle", body)
 
     def test_callback_wrong_receipt_endpoint_stops_and_stale_low_level_payload_never_leaves(self):
-        payload = callback_scan.encoded_payload({"job_id": JOB, "scan_generation": GEN, "error": "fixture"})
+        payload = callback_scan.encoded_payload({"job_id": JOB, "scan_generation": GEN, "scan_attempt": ATTEMPT, "error": "fixture"})
         with patch.dict(os.environ, environment(), clear=True), patch(
             "urllib.request.urlopen", return_value=Response("https://abscissa.dev/api/internal/scan-results", {"status": "failed"})
         ) as open_url, patch.object(callback_scan.time, "sleep") as sleep:
@@ -236,9 +244,19 @@ class GenerationTransportTests(unittest.TestCase):
                 callback_scan.submit_callback(callback_scan.encoded_payload({"job_id": JOB, "scan_generation": OLD, "error": "fixture"}))
             open_url.assert_not_called()
 
+    def test_failure_retry_uses_exact_original_signed_bytes(self):
+        with patch.dict(os.environ, environment(SCAN_ATTEMPT_JSON=json.dumps(ATTEMPT)), clear=True), patch(
+            "urllib.request.urlopen", side_effect=[urllib.error.URLError("fixture timeout"),
+            Response(ENDPOINTS["callback"], {"status": "failed"})]
+        ) as open_url, patch.object(callback_scan.time, "sleep"):
+            self.assertEqual(callback_scan.main([]), 0)
+            first, second = (call.args[0] for call in open_url.call_args_list)
+            self.assertEqual(first.data, second.data)
+            self.assertEqual(first.get_header("X-ide-scanner-signature"), second.get_header("X-ide-scanner-signature"))
+
     def test_generation_callback_rejection_is_not_retried(self):
         for status in (404, 409):
-            with self.subTest(status=status), patch.dict(os.environ, environment(), clear=True), patch(
+            with self.subTest(status=status), patch.dict(os.environ, environment(SCAN_ATTEMPT_JSON=json.dumps(ATTEMPT)), clear=True), patch(
                 "urllib.request.urlopen", side_effect=urllib.error.HTTPError(
                     ENDPOINTS["callback"], status, "rejected", {}, BytesIO(b"untrusted body")
                 )
@@ -249,7 +267,7 @@ class GenerationTransportTests(unittest.TestCase):
                 sleep.assert_not_called()
 
     def test_fresh_unknown_callback_error_does_not_echo_provider_text(self):
-        with patch.dict(os.environ, environment(), clear=True), patch(
+        with patch.dict(os.environ, environment(SCAN_ATTEMPT_JSON=json.dumps(ATTEMPT)), clear=True), patch(
             "urllib.request.urlopen", side_effect=urllib.error.HTTPError(
                 ENDPOINTS["callback"], 422, "reject", {}, BytesIO(b"synthetic sensitive source detail")
             )
@@ -301,6 +319,11 @@ class GenerationTransportTests(unittest.TestCase):
                 with self.assertRaises(scan_generation.GenerationProtocolError):
                     callback_scan.submit_callback(payload)
                 open_url.assert_not_called()
+        # Explicit attempt even without a generation is never legacy.
+        with patch.dict(os.environ, env, clear=True), patch("urllib.request.urlopen") as open_url:
+            with self.assertRaises(scan_generation.GenerationProtocolError):
+                callback_scan.submit_callback(gzip.compress(json.dumps({"job_id": JOB, "scan_attempt": None, "error": "fixture"}).encode()))
+            open_url.assert_not_called()
         # Omitted-field, valid legacy bytes still sign and send unchanged.
         payload = gzip.compress(json.dumps({"job_id": JOB, "error": "fixture"}).encode())
         with patch.dict(os.environ, env, clear=True), patch(
@@ -312,7 +335,7 @@ class GenerationTransportTests(unittest.TestCase):
     def test_legacy_missing_generation_stays_legacy_and_never_accepts_staging_echo(self):
         old_url = "https://abscissa.dev/api/internal/scan-jobs/claim"
         env = {"SCAN_CLAIM_URLS": old_url, "SCAN_RUNNER_SECRET": "fixture", "SCAN_GITHUB_SHA": "a"*40}
-        legacy_job = {k: v for k, v in claimed(callback_url="https://abscissa.dev/api/internal/scan-results").items() if k != "scan_generation"}
+        legacy_job = {k: v for k, v in claimed(callback_url="https://abscissa.dev/api/internal/scan-results").items() if k not in ("scan_generation", "scan_attempt")}
         with patch.dict(os.environ, env, clear=True), patch("urllib.request.urlopen", return_value=Response(old_url, legacy_job)) as open_url:
             self.assertEqual(claim_scan.claim_job(old_url), legacy_job)
             self.assertNotIn("scan_generation", json.loads(open_url.call_args.args[0].data))
@@ -348,7 +371,7 @@ class GenerationReceiptTests(unittest.TestCase):
                 run_scan_worker, "require_runtime_preflight"
             ), patch.object(run_scan_worker, "run_scan", side_effect=fake_scan), patch(
                 "urllib.request.urlopen", side_effect=[
-                    Response(ENDPOINTS["claim"], claimed()),
+                    Response(ENDPOINTS["claim"], claimed(scan_attempt=WORKER_ATTEMPT)),
                     Response(ENDPOINTS["callback"], {"scan_id": SCAN}),
                 ]
             ) as open_url:
@@ -357,7 +380,9 @@ class GenerationReceiptTests(unittest.TestCase):
                 wrapper = json.loads(gzip.decompress(open_url.call_args_list[1].args[0].data))
                 self.assertEqual(wrapper["scan_generation"], GEN)
                 self.assertEqual(wrapper["bundle"], {"extensions": []})
-            bundle = root / (JOB + ".json")
+                self.assertEqual(wrapper["scan_attempt"], WORKER_ATTEMPT)
+                original_wire = open_url.call_args_list[1].args[0].data
+            bundle = root / (JOB + "-attempt-1.json")
             receipt = json.loads(callback_receipt.receipt_path(bundle).read_text())
             self.assertEqual(receipt["format"], callback_receipt.GENERATION_RECEIPT_FORMAT)
             self.assertEqual(receipt["scan_generation"], GEN)
@@ -368,9 +393,27 @@ class GenerationReceiptTests(unittest.TestCase):
                 self.assertEqual(replay_scan_callback.main([str(bundle)]), 0)
                 request = open_url.call_args.args[0]
                 self.assertEqual(json.loads(gzip.decompress(request.data))["scan_generation"], GEN)
+                self.assertEqual(request.data, original_wire)
                 self.assertEqual(request.get_header("X-ide-scanner-signature"), hmac.new(
                     b"fixture-signature-not-real", request.data, hashlib.sha256
                 ).hexdigest())
+            receipt_path = callback_receipt.receipt_path(bundle)
+            original_receipt = receipt_path.read_bytes()
+            with patch.dict(os.environ, environment(), clear=True), patch.object(callback_receipt, "_receipt_snapshot", wraps=callback_receipt._receipt_snapshot) as read_receipt, patch("urllib.request.urlopen", return_value=Response(ENDPOINTS["callback"], {"scan_id": SCAN})):
+                self.assertEqual(callback_scan.main([str(bundle)]), 0)
+                read_receipt.assert_called_once()
+            receipt_path.write_text(json.dumps({**receipt, "scan_attempt": {**WORKER_ATTEMPT, "attempt_count": 2}}))
+            with patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as open_url:
+                with self.assertRaises(scan_generation.GenerationProtocolError):
+                    callback_scan.main([str(bundle)])
+                open_url.assert_not_called()
+            receipt_path.write_bytes(original_receipt)
+            wire_path = callback_receipt.wire_path(bundle)
+            wire_path.write_bytes(original_wire + b"x")
+            with patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as open_url:
+                with self.assertRaises(scan_generation.GenerationProtocolError):
+                    callback_scan.main([str(bundle)])
+                open_url.assert_not_called()
             with patch.dict(os.environ, environment(SCAN_GENERATION_ID=OLD), clear=True), patch(
                 "urllib.request.urlopen"
             ) as open_url:
@@ -391,11 +434,12 @@ class GenerationReceiptTests(unittest.TestCase):
             with patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as open_url:
                 with self.assertRaises(ValueError):
                     replay_scan_callback.main([str(bundle)])
-                callback_receipt.write_callback_receipt(bundle, {k: v for k, v in claimed().items() if k != "scan_generation"}, "a"*40)
+                callback_receipt.write_callback_receipt(bundle, {k: v for k, v in claimed().items() if k not in ("scan_generation", "scan_attempt")}, "a"*40)
                 with self.assertRaises(ValueError):
                     replay_scan_callback.main([str(bundle)])
                 with self.assertRaises(ValueError):
                     callback_receipt.write_callback_receipt(bundle, claimed(), "")
+                callback_receipt.receipt_path(bundle).unlink()
                 callback_receipt.write_callback_receipt(bundle, claimed(), "a"*40)
                 with patch.dict(os.environ, environment(SCAN_GITHUB_SHA="b"*40, IDE_SCANNER_BUILD_SHA="b"*40), clear=True):
                     with self.assertRaises(ValueError):

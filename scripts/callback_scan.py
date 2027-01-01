@@ -141,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("target platform is invalid")
     value = {"job_id": os.environ["SCAN_JOB_ID"], "target_platform": target_platform or None}
     bundle_content: bytes | None = None
+    stored_wire: bytes | None = None
     if generation is not None:
         if not scan_generation.JOB_RE.fullmatch(value["job_id"]):
             raise scan_generation.GenerationProtocolError("Fresh callback job identity is invalid.")
@@ -153,14 +154,17 @@ def main(argv: list[str] | None = None) -> int:
                     bundle_content = stream.read(MAX_DECODED_CALLBACK_BYTES + 1)
                 if len(bundle_content) > MAX_DECODED_CALLBACK_BYTES:
                     raise ValueError("oversize bundle")
-                _, platform = callback_receipt.resolve_replay_contract(
-                    bundle_path, value["job_id"], os.environ.get("SCAN_PURPOSE", ""), target_platform,
-                    scan_generation=generation, bundle_content=bundle_content,
-                    scanner_build=scan_generation.replay_build_context(),
+                stored_wire = callback_receipt.read_fresh_wire(
+                    bundle_path, value["job_id"], generation, bundle_content, scan_generation.replay_build_context(),
+                    os.environ.get("SCAN_PURPOSE", ""), target_platform, MAX_CALLBACK_BYTES,
                 )
             except (OSError, ValueError) as error:
                 raise scan_generation.GenerationProtocolError("Fresh callback requires the exact generation-bound receipt.") from error
-            value["target_platform"] = platform or None
+            # No recompression on replay, even across Python versions.
+            result = submit_callback(stored_wire, expected_generation=generation)
+            print(fresh_callback_receipt(result, True))
+            return 0
+        value["scan_attempt"] = scan_generation.attempt_from_environment()
     elif bundle_path and bundle_path.exists():
         # A known fresh artifact cannot be silently sent by the old direct
         # CLI. Legacy artifacts/receipts retain their original path.
@@ -198,8 +202,6 @@ def fresh_callback_receipt(raw: str, has_bundle: bool) -> str:
         return json.dumps({"scan_id": scan_id})
     if not has_bundle and receipt == {"status": "failed"}:
         return json.dumps({"status": "failed"})
-    if not has_bundle and valid_scan and receipt.get("status") == "complete" and set(receipt) == {"status", "scan_id"}:
-        return json.dumps({"status": "complete", "scan_id": scan_id})
     raise scan_generation.GenerationProtocolError("Fresh callback did not return a verified result receipt.")
 
 
@@ -216,6 +218,9 @@ def validate_fresh_callback_payload(payload: bytes, generation: str) -> None:
             raise ValueError("oversize")
         value = json.loads(raw, object_pairs_hook=scan_generation.unique_json_object, parse_constant=reject_json_constant, parse_float=finite_json_float)
         scan_generation.verify_generation_echo(value, generation)
+        attempt = scan_generation.parse_attempt(value.get("scan_attempt"))
+        if "SCAN_ATTEMPT_JSON" in os.environ and scan_generation.attempt_from_environment() != attempt:
+            raise ValueError("Wrong callback attempt context")
         if (
             not isinstance(value, dict)
             or value.get("job_id") != os.environ.get("SCAN_JOB_ID")
