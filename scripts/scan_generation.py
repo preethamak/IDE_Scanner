@@ -218,3 +218,45 @@ def validate_claim(job: object, generation: str | None, expected_job_id: str | N
     if os.environ.get("SCAN_GITHUB_SHA") and attempt["scanner_build"] != os.environ["SCAN_GITHUB_SHA"]:
         raise GenerationProtocolError("Fresh claim attempt has a different scanner build.")
     validate_control_endpoint(job["callback_url"], "callback", generation)
+
+
+PROVIDER_REQUEST_KEYS = {"extension_id", "version", "registry", "target_platform"}
+
+
+def parse_provider_request(value: object) -> dict[str, str]:
+    if not isinstance(value, dict) or set(value) != PROVIDER_REQUEST_KEYS:
+        raise GenerationProtocolError("Fresh provider request is missing or malformed.")
+    extension, version, registry, platform = (value[key] for key in ("extension_id", "version", "registry", "target_platform"))
+    if (not isinstance(extension, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*\.[a-z0-9][a-z0-9_.-]*", extension)
+            or not isinstance(version, str) or not VERSION_RE.fullmatch(version)
+            or registry not in ("vs-marketplace", "openvsx")
+            or not isinstance(platform, str) or not TARGET_RE.fullmatch(platform)
+            or (registry == "openvsx" and platform != "universal")):
+        raise GenerationProtocolError("Fresh provider request identity is invalid.")
+    return {key: value[key] for key in ("extension_id", "version", "registry", "target_platform")}
+
+
+def provider_request_from_claim(job: dict) -> dict[str, str]:
+    return parse_provider_request({key: job.get(key) for key in PROVIDER_REQUEST_KEYS})
+
+
+def provider_bundle_matches(bundle: object, request: object) -> bool:
+    """Only check the local requested slot; never infer origin or acquisition proof."""
+    target = parse_provider_request(request)
+    if not isinstance(bundle, dict):
+        return False
+    rows = bundle.get("extensions")
+    details = list(rows.values()) if isinstance(rows, dict) else rows
+    if not isinstance(details, list) or len(details) != 1 or not isinstance(details[0], dict):
+        return False
+    detail = details[0]
+    identity = detail.get("artifact_identity")
+    return (isinstance(identity, dict)
+            and isinstance(detail.get("extension_id"), str)
+            and detail["extension_id"].lower() == target["extension_id"]
+            and detail.get("version") == target["version"]
+            and identity.get("registry") == target["registry"]
+            and identity.get("requested_registry") == target["registry"]
+            and identity.get("requested_target_platform") == target["target_platform"]
+            and identity.get("original_registry_artifact") is False
+            and isinstance(identity.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", identity["sha256"]) is not None)
