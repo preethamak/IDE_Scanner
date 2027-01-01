@@ -84,13 +84,19 @@ def enrich_registry(extensions: list[Any], online: bool = False) -> dict[str, An
         return {"enabled": False, "findings": [], "errors": []}
 
     errors: list[dict[str, str]] = []
-    removed, removed_error = _fetch_removed_packages()
+    # A qualified Open VSX acquisition is not the similarly named Marketplace listing.
+    # Keep existing enrichment for all legacy callers; do not apply cross-provider reputation.
+    marketplace_extensions = [extension for extension in extensions if getattr(extension, "artifact_identity", {}).get("requested_registry") != "openvsx"]
+    qualified_openvsx = len(marketplace_extensions) != len(extensions)
+    if qualified_openvsx:
+        errors.append({"source": "openvsx-reputation", "message": "Provider-qualified reputation unavailable; VS Marketplace evidence not used."})
+    removed, removed_error = _fetch_removed_packages() if marketplace_extensions or not qualified_openvsx else ({}, None)
     if removed_error:
         errors.append({"source": "removed-packages", "message": removed_error})
 
     marketplace_metadata, marketplace_errors = _fetch_marketplace_metadata_many([
-        extension.extension_id for extension in extensions
-    ])
+        extension.extension_id for extension in marketplace_extensions
+    ]) if marketplace_extensions or not qualified_openvsx else ({}, [])
     errors.extend(marketplace_errors)
     osv_by_extension, osv_errors = _check_osv_many(extensions)
     errors.extend(osv_errors)
@@ -101,7 +107,8 @@ def enrich_registry(extensions: list[Any], online: bool = False) -> dict[str, An
 
     findings: list[dict[str, Any]] = []
     for extension in extensions:
-        removed_entry = removed.get(extension.extension_id.lower())
+        marketplace_reputation = getattr(extension, "artifact_identity", {}).get("requested_registry") != "openvsx"
+        removed_entry = removed.get(extension.extension_id.lower()) if marketplace_reputation else None
         if removed_entry:
             removed_type = str(removed_entry["type"]).strip()
             removed_type_lower = removed_type.lower()
@@ -125,7 +132,8 @@ def enrich_registry(extensions: list[Any], online: bool = False) -> dict[str, An
                 "evidence": removed_entry,
             })
         findings.extend(osv_by_extension.get(extension.extension_id, []))
-        findings.extend(_marketplace_metadata_findings(extension.extension_id, marketplace_metadata.get(extension.extension_id)))
+        if marketplace_reputation:
+            findings.extend(_marketplace_metadata_findings(extension.extension_id, marketplace_metadata.get(extension.extension_id)))
         findings.extend(_repository_metadata_findings(
             extension.extension_id,
             repo_metadata.get(str(getattr(extension, "repository", "") or "")),
