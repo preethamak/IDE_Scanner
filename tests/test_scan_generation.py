@@ -81,6 +81,10 @@ def claimed(**updates):
     }
 
 
+def fixture_bundle():
+    return {"extensions": [{"extension_id": "publisher.extension", "version": "1.0.0", "artifact_identity": {"sha256": "a"*64, "registry": "vs-marketplace", "requested_registry": "vs-marketplace", "requested_target_platform": "linux-x64", "original_registry_artifact": False}}]}
+
+
 def enqueued(**updates):
     return {"scan_generation": GEN, "jobs": [{
         "id": JOB, "extension_id": "publisher.extension", "version": "1.0.0",
@@ -381,7 +385,7 @@ class GenerationReceiptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             def fake_scan(_job, bundle, **_opts):
-                bundle.write_text('{"extensions":[]}', encoding="utf-8")
+                bundle.write_text(json.dumps(fixture_bundle()), encoding="utf-8")
                 return True
             with patch.dict(os.environ, environment(IDE_SCANNER_WORKER_ARTIFACTS=tmp), clear=True), patch.object(
                 run_scan_worker, "require_runtime_preflight"
@@ -395,7 +399,8 @@ class GenerationReceiptTests(unittest.TestCase):
                 self.assertEqual(open_url.call_count, 2)
                 wrapper = json.loads(gzip.decompress(open_url.call_args_list[1].args[0].data))
                 self.assertEqual(wrapper["scan_generation"], GEN)
-                self.assertEqual(wrapper["bundle"], {"extensions": []})
+                self.assertEqual(wrapper["bundle"], fixture_bundle())
+                self.assertEqual(wrapper["provider_request"], scan_generation.provider_request_from_claim(claimed()))
                 self.assertEqual(wrapper["scan_attempt"], WORKER_ATTEMPT)
                 original_wire = open_url.call_args_list[1].args[0].data
             bundle = root / (JOB + "-attempt-1.json")
@@ -423,6 +428,11 @@ class GenerationReceiptTests(unittest.TestCase):
                 with self.assertRaises(scan_generation.GenerationProtocolError):
                     callback_scan.main([str(bundle)])
                 open_url.assert_not_called()
+            receipt_path.write_text(json.dumps({**receipt, "provider_request": {**receipt["provider_request"], "registry": "openvsx", "target_platform": "universal"}}))
+            with patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as request:
+                with self.assertRaises(scan_generation.GenerationProtocolError):
+                    callback_scan.main([str(bundle)])
+                request.assert_not_called()
             receipt_path.write_bytes(original_receipt)
             wire_path = callback_receipt.wire_path(bundle)
             wire_path.write_bytes(original_wire + b"x")
@@ -446,7 +456,7 @@ class GenerationReceiptTests(unittest.TestCase):
     def test_fresh_replay_requires_original_receipt_and_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp) / (JOB + ".json")
-            bundle.write_text('{"extensions":[]}', encoding="utf-8")
+            bundle.write_text(json.dumps(fixture_bundle()), encoding="utf-8")
             with patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as open_url:
                 with self.assertRaises(ValueError):
                     replay_scan_callback.main([str(bundle)])
