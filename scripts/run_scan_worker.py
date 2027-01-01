@@ -102,7 +102,13 @@ def main() -> int:
             return 2
 
         try:
-            bundle_path = artifact_root / f"{safe_name(str(job['id']))}.json"
+            name = safe_name(str(job["id"]))
+            if generation is not None:
+                attempt = scan_generation.parse_attempt(job["scan_attempt"])
+                name += f"-attempt-{attempt['attempt_count']}"
+            bundle_path = artifact_root / f"{name}.json"
+            if generation is not None and (bundle_path.exists() or callback_receipt.receipt_path(bundle_path).exists() or callback_receipt.wire_path(bundle_path).exists()):
+                raise scan_generation.GenerationProtocolError("Fresh attempt artifacts already exist; do not overwrite.")
             scan_result = run_scan(job, bundle_path, timeout_seconds=job_timeout)
             failure_reason = scan_failure_reason(bundle_path, job) if not scan_result else None
             callback_result = submit_result(
@@ -206,7 +212,7 @@ def run_scan(job: dict[str, object], bundle_path: Path, *, timeout_seconds: int 
     environment = os.environ.copy()
     if generation is not None:
         # The acquisition subprocess does not require control-plane secrets.
-        for key in ("SCAN_RUNNER_SECRET", "SCAN_CALLBACK_SECRET", "SCAN_GENERATION_ID",
+        for key in ("SCAN_RUNNER_SECRET", "SCAN_CALLBACK_SECRET", "SCAN_ATTEMPT_JSON", "SCAN_GENERATION_ID",
                     "SCAN_GENERATION_ORIGIN", "SCAN_CLAIM_URLS", "SCAN_CLAIM_URL",
                     "SCAN_ENQUEUE_URL", "SCAN_CALLBACK_URL"):
             environment.pop(key, None)
@@ -412,6 +418,7 @@ def submit_result(
     scan_generation.validate_claim(job, generation)
     with temporary_environment(
         {
+            **({"SCAN_ATTEMPT_JSON": json.dumps(scan_generation.parse_attempt(job["scan_attempt"]))} if generation is not None else {}),
             "SCAN_JOB_ID": str(job["id"]),
             "SCAN_CALLBACK_URL": str(job["callback_url"]),
             "SCAN_TARGET_PLATFORM": str(job.get("target_platform") or ""),
@@ -434,6 +441,8 @@ def submit_result(
         except (callback_scan.CallbackStorageDeferred, scan_generation.GenerationProtocolError):
             raise
         except Exception as error:  # noqa: BLE001 - callback status is reflected in D1 and the run summary.
+            if generation is not None:
+                raise scan_generation.GenerationProtocolError("Fresh callback not confirmed; stop drain without alternate terminal submission.") from error
             print(f"Callback failed for {job['id']}: {error}", file=sys.stderr)
             return False
 
@@ -443,6 +452,7 @@ def report_failure(job: dict[str, object], error_message: str) -> bool:
     scan_generation.validate_claim(job, generation)
     with temporary_environment(
         {
+            **({"SCAN_ATTEMPT_JSON": json.dumps(scan_generation.parse_attempt(job["scan_attempt"]))} if generation is not None else {}),
             "SCAN_JOB_ID": str(job["id"]),
             "SCAN_CALLBACK_URL": str(job["callback_url"]),
             "SCAN_TARGET_PLATFORM": str(job.get("target_platform") or ""),
@@ -456,6 +466,8 @@ def report_failure(job: dict[str, object], error_message: str) -> bool:
         except (callback_scan.CallbackStorageDeferred, scan_generation.GenerationProtocolError):
             raise
         except Exception as error:  # noqa: BLE001 - preserve the original failure and continue draining.
+            if generation is not None:
+                raise scan_generation.GenerationProtocolError("Fresh failure callback not confirmed; stop drain.") from error
             print(f"Failure callback failed for {job['id']}: {error}", file=sys.stderr)
             return False
 
