@@ -27,6 +27,34 @@ TARGET_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 BUILD_RE = re.compile(r"[0-9a-f]{40}")
 PURPOSES = frozenset({"benchmark", "public_intelligence", "user_request", "guest_trial", "team_badge"})
 MAX_CONTROL_RESPONSE_BYTES = 64 * 1024
+MAX_SAFE_INTEGER = 9007199254740991
+ATTEMPT_KEYS = {"attempt_count", "runner_id", "github_run_id", "scanner_build"}
+
+
+def parse_attempt(value: object) -> dict[str, object]:
+    """Same four-field contract as web #242, including JSON safe integers."""
+    if not isinstance(value, dict) or set(value) != ATTEMPT_KEYS:
+        raise GenerationProtocolError("Fresh scan attempt is missing or malformed.")
+    for key in ("attempt_count", "github_run_id"):
+        if type(value[key]) is not int or not 0 < value[key] <= MAX_SAFE_INTEGER:
+            raise GenerationProtocolError("Fresh scan attempt integer is invalid.")
+    runner, build = value["runner_id"], value["scanner_build"]
+    if not isinstance(runner, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,120}", runner) or not isinstance(build, str) or not BUILD_RE.fullmatch(build):
+        raise GenerationProtocolError("Fresh scan attempt identity is invalid.")
+    return {key: value[key] for key in ("attempt_count", "runner_id", "github_run_id", "scanner_build")}
+
+
+def attempt_from_environment() -> dict[str, object]:
+    try:
+        return parse_attempt(json.loads(os.environ.get("SCAN_ATTEMPT_JSON", ""), object_pairs_hook=unique_json_object))
+    except (ValueError, TypeError) as error:
+        raise GenerationProtocolError("Fresh callback needs the exact claim attempt.") from error
+
+
+def validate_claim_attempt(job: dict, request: dict) -> None:
+    attempt = parse_attempt(job.get("scan_attempt"))
+    if attempt["runner_id"] != request["runner_id"] or attempt["github_run_id"] != int(request["github_run_id"]) or attempt["scanner_build"] != request["github_sha"]:
+        raise GenerationProtocolError("Fresh scan claim attempt differs from request.")
 
 
 class GenerationProtocolError(RuntimeError):
@@ -157,7 +185,7 @@ def read_control_json(response, endpoint: str) -> dict[str, object]:
 
 def verify_generation_echo(payload: object, generation: str | None) -> None:
     if generation is None:
-        if isinstance(payload, dict) and "scan_generation" in payload:
+        if isinstance(payload, dict) and ("scan_generation" in payload or "scan_attempt" in payload):
             raise GenerationProtocolError("Legacy scan response unexpectedly contains a generation identity.")
         return
     if not isinstance(payload, dict) or payload.get("scan_generation") != generation:
@@ -184,4 +212,7 @@ def validate_claim(job: object, generation: str | None, expected_job_id: str | N
         or not isinstance(job.get("callback_url"), str)
     ):
         raise GenerationProtocolError("Fresh scan claim identity is missing or invalid.")
+    attempt = parse_attempt(job.get("scan_attempt"))
+    if os.environ.get("SCAN_GITHUB_SHA") and attempt["scanner_build"] != os.environ["SCAN_GITHUB_SHA"]:
+        raise GenerationProtocolError("Fresh claim attempt has a different scanner build.")
     validate_control_endpoint(job["callback_url"], "callback", generation)
