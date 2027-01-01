@@ -52,6 +52,112 @@ class RegistryTests(unittest.TestCase):
         self.assertNotIn("redhat.fabric8-analytics", findings)
         self.assertEqual(findings["example.extension"][0]["rule_id"], "malicious-npm-dependency")
 
+    def test_exact_registry_acquisition_selects_only_requested_provider(self) -> None:
+        exact = {
+            "found": True, "publisher": "publisher", "extension_name": "name",
+            "version": "1.2.3", "registry": "vs-marketplace",
+            "download_url": "https://open-vsx.org/wrong.vsix", "vsix_sha256": "a"*64,
+        }
+        observed = {}
+        def download(url, handle, **kwargs):
+            handle.write(bytes([80, 75, 3, 4]) + b"synthetic")
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "ide_scanner.registry._fetch_marketplace_metadata", return_value=(exact, None)
+        ) as marketplace, patch("ide_scanner.registry._fetch_openvsx_metadata") as openvsx, patch(
+            "ide_scanner.registry._download_to_file", side_effect=download
+        ) as fetch:
+            path = download_marketplace_vsix("publisher.name", "1.2.3", "linux-x64", temp,
+                                             registry_out=observed, exact_registry="vs-marketplace")
+            self.assertEqual(path.read_bytes(), bytes([80, 75, 3, 4]) + b"synthetic")
+            self.assertEqual(observed["registry"], "vs-marketplace")
+            self.assertEqual(observed["target_platform"], "linux-x64")
+            self.assertEqual(observed["integrity_metadata_matches_artifact"], "false")
+            self.assertNotIn("sha256_verified", observed)
+            self.assertEqual(fetch.call_args.args[0], "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/publisher/vsextensions/name/1.2.3/vspackage?targetPlatform=linux-x64")
+            marketplace.assert_called_once_with("publisher.name")
+            openvsx.assert_not_called()
+
+    def test_exact_openvsx_uses_reported_identity_and_never_marketplace_fallback(self) -> None:
+        observed = {}
+        raw = {**OPENVSX_EXTENSION}
+        def download(url, handle, **kwargs):
+            handle.write(bytes([80, 75, 3, 4]) + b"synthetic")
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "ide_scanner.registry._http_get_text", return_value=json.dumps(raw)
+        ), patch("ide_scanner.registry._fetch_marketplace_metadata") as marketplace, patch(
+            "ide_scanner.registry._download_to_file", side_effect=download
+        ) as fetch:
+            path = download_marketplace_vsix("tintinweb.vscode-vyper", "0.1.0", destination_dir=temp,
+                                             registry_out=observed, exact_registry="openvsx")
+            self.assertEqual(path.read_bytes(), bytes([80, 75, 3, 4]) + b"synthetic")
+            self.assertEqual(observed["registry"], "openvsx")
+            self.assertEqual(observed["integrity_metadata_matches_artifact"], "false")
+            self.assertNotIn("sha256_verified", observed)
+            self.assertEqual(fetch.call_args.args[0], raw["files"]["download"])
+            marketplace.assert_not_called()
+
+    def test_exact_registry_invalid_identity_and_failure_do_not_fallback(self) -> None:
+        good = {"found": True, "publisher": "publisher", "extension_name": "name",
+                "version": "1.2.3", "registry": "vs-marketplace"}
+        for metadata in ({**good, "version": "1.2.4"}, {**good, "publisher": "other"},
+                         {**good, "registry": "openvsx"}, {"found": False}):
+            with self.subTest(metadata=metadata), patch(
+                "ide_scanner.registry._fetch_marketplace_metadata", return_value=(metadata, None)
+            ), patch("ide_scanner.registry._fetch_openvsx_metadata") as fallback, patch(
+                "ide_scanner.registry._download_to_file"
+            ) as fetch:
+                with self.assertRaises(MarketplaceDownloadError):
+                    download_marketplace_vsix("publisher.name", "1.2.3", exact_registry="vs-marketplace")
+                fallback.assert_not_called()
+                fetch.assert_not_called()
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "ide_scanner.registry._fetch_marketplace_metadata", return_value=(good, None)
+        ), patch("ide_scanner.registry._fetch_openvsx_metadata") as fallback, patch(
+            "ide_scanner.registry._download_to_file", side_effect=MarketplaceDownloadError("fixture failure")
+        ) as fetch:
+            with self.assertRaises(MarketplaceDownloadError):
+                download_marketplace_vsix("publisher.name", "1.2.3", destination_dir=temp, exact_registry="vs-marketplace")
+            fallback.assert_not_called()
+            fetch.assert_called_once()
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_exact_openvsx_rejects_missing_identity_and_wrong_origin(self) -> None:
+        for raw in ({**OPENVSX_EXTENSION, "namespace": ""}, {**OPENVSX_EXTENSION, "version": "0.1.1"},
+                    {**OPENVSX_EXTENSION, "files": {"download": "https://open-vsx.org.evil.example/file"}},
+                    {**OPENVSX_EXTENSION, "files": {"download": "https://other.example/open-vsx.org/file"}}):
+            with self.subTest(raw=raw), patch("ide_scanner.registry._http_get_text", return_value=json.dumps(raw)), patch(
+                "ide_scanner.registry._fetch_marketplace_metadata"
+            ) as fallback, patch("ide_scanner.registry._download_to_file") as fetch:
+                with self.assertRaises(MarketplaceDownloadError):
+                    download_marketplace_vsix("tintinweb.vscode-vyper", "0.1.0", exact_registry="openvsx")
+                fallback.assert_not_called()
+                fetch.assert_not_called()
+        for registry, version, platform in (("marketplace", "1.2.3", None), ("openvsx", None, None),
+                                            ("openvsx", "1.2.3", "linux-x64")):
+            with self.subTest(registry=registry), patch("ide_scanner.registry._fetch_marketplace_metadata") as marketplace, patch(
+                "ide_scanner.registry._fetch_openvsx_metadata"
+            ) as openvsx:
+                with self.assertRaises(MarketplaceDownloadError):
+                    download_marketplace_vsix("publisher.name", version, platform, exact_registry=registry)
+                marketplace.assert_not_called()
+                openvsx.assert_not_called()
+
+    def test_exact_registry_rejects_noncanonical_id_or_stale_observation(self) -> None:
+        for extension_id, platform, observation in (
+            ("Publisher.name", "linux-x64", {}),
+            ("publisher.name\n", "linux-x64", {}),
+            ("publisher.name", " Linux-x64 ", {}),
+            ("publisher.name", "", {}),
+            ("publisher.name", "linux-x64", {"sha256_verified": "true"}),
+        ):
+            with self.subTest(extension_id=extension_id, platform=platform), patch(
+                "ide_scanner.registry._fetch_marketplace_metadata"
+            ) as fetch:
+                with self.assertRaises(MarketplaceDownloadError):
+                    download_marketplace_vsix(extension_id, "1.2.3", platform,
+                                             registry_out=observation, exact_registry="vs-marketplace")
+                fetch.assert_not_called()
+
     def test_marketplace_downloader_rejects_private_or_non_https_urls(self) -> None:
         with self.assertRaisesRegex(MarketplaceDownloadError, "public HTTPS"):
             _download_to_file("http://127.0.0.1/extension.vsix", tempfile.TemporaryFile(), 1024, 5)

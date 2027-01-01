@@ -174,6 +174,8 @@ def download_marketplace_vsix(
     max_bytes: int | None = None,
     timeout: int | None = None,
     registry_out: dict[str, str] | None = None,
+    *,
+    exact_registry: str | None = None,
 ) -> Path:
     """Resolve `publisher.name` (optionally pinned to `version`) against the VS
     Marketplace gallery API and download the VSIX package to a temp file.
@@ -182,12 +184,38 @@ def download_marketplace_vsix(
     Caller owns the returned path and is responsible for deleting it."""
     max_bytes = _bounded_positive_env("IDE_SCANNER_MAX_VSIX_BYTES", MAX_VSIX_DOWNLOAD_BYTES, MAX_CONFIGURED_VSIX_DOWNLOAD_BYTES) if max_bytes is None else max_bytes
     timeout = _bounded_positive_env("IDE_SCANNER_VSIX_DOWNLOAD_TIMEOUT", VSIX_DOWNLOAD_TIMEOUT, 600) if timeout is None else timeout
+    if exact_registry is not None:
+        if (not isinstance(extension_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*\.[a-z0-9][a-z0-9_.-]*", extension_id)
+                or (target_platform is not None and (not isinstance(target_platform, str) or not TARGET_PLATFORM_RE.fullmatch(target_platform)))):
+            raise MarketplaceDownloadError("Exact registry acquisition requires canonical extension and platform identities.")
+        if registry_out:
+            raise MarketplaceDownloadError("Exact registry acquisition requires a fresh observation dictionary.")
     resolved_id = parse_marketplace_reference(extension_id)
     target_platform = str(target_platform or "").strip().lower() or None
     if target_platform and not TARGET_PLATFORM_RE.fullmatch(target_platform):
         raise MarketplaceDownloadError("Marketplace target platform is invalid.")
-    metadata, error = _fetch_marketplace_metadata(resolved_id)
-    if error or not metadata or not metadata.get("found"):
+    # Explicit provider selection is source-only groundwork for future qualified
+    # claims. It is NOT independent provenance, signature, platform, or digest
+    # attestation. Legacy callers retain their existing fallback behavior.
+    if exact_registry is not None:
+        if exact_registry not in ("vs-marketplace", "openvsx"):
+            raise MarketplaceDownloadError("Exact acquisition registry is unsupported.")
+        if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}", version):
+            raise MarketplaceDownloadError("Exact registry acquisition requires a canonical pinned version.")
+        if exact_registry == "openvsx" and target_platform:
+            raise MarketplaceDownloadError("Target-platform-qualified acquisition requires VS Marketplace.")
+        if exact_registry == "openvsx":
+            metadata, error = _fetch_openvsx_metadata(resolved_id, version, require_reported_identity=True)
+        else:
+            metadata, error = _fetch_marketplace_metadata(resolved_id)
+        if (error or not metadata or metadata.get("found") is not True
+                or metadata.get("registry") != exact_registry
+                or str(metadata.get("publisher") or "").lower() + "." + str(metadata.get("extension_name") or "").lower() != resolved_id.lower()
+                or metadata.get("version") != version):
+            raise MarketplaceDownloadError("Exact registry did not resolve the requested pinned release.")
+    else:
+        metadata, error = _fetch_marketplace_metadata(resolved_id)
+    if exact_registry is None and (error or not metadata or not metadata.get("found")):
         metadata, openvsx_error = _fetch_openvsx_metadata(resolved_id, version)
         if openvsx_error:
             reasons = "; ".join(item for item in (error, openvsx_error) if item)
@@ -222,8 +250,31 @@ def download_marketplace_vsix(
     if target_platform:
         separator = "&" if "?" in download_url else "?"
         download_url = f"{download_url}{separator}targetPlatform={quote(target_platform, safe='')}"
+    if exact_registry is not None:
+        # Pin the initial URL to the chosen provider. Existing bounded public
+        # redirect handling remains; redirects are not provenance attestations.
+        if exact_registry == "openvsx":
+            try:
+                candidate = urlparse(metadata_download_url)
+                if (candidate.scheme != "https" or candidate.hostname != "open-vsx.org"
+                        or candidate.port not in (None, 443) or candidate.username is not None
+                        or candidate.password is not None or not candidate.path or candidate.fragment):
+                    raise ValueError("invalid provider URL")
+            except ValueError as exc:
+                raise MarketplaceDownloadError("Exact Open VSX download URL is missing or unsupported.") from exc
+            download_url = metadata_download_url
+        else:
+            # Metadata asset hosts are not a verified provider boundary. Use
+            # the requested release's official gallery package route instead.
+            publisher, name = resolved_id.split(".", 1)
+            download_url = (
+                f"https://marketplace.visualstudio.com/_apis/public/gallery/publishers/{publisher}/"
+                f"vsextensions/{name}/{target_version}/vspackage"
+            )
+            if target_platform:
+                download_url += f"?targetPlatform={quote(target_platform, safe='')}"
     download_urls = [download_url]
-    if metadata.get("registry") != "openvsx" and not target_platform:
+    if exact_registry is None and metadata.get("registry") != "openvsx" and not target_platform:
         openvsx_metadata, _ = _fetch_openvsx_metadata(resolved_id, version)
         openvsx_url = str((openvsx_metadata or {}).get("download_url") or "")
         # Never satisfy an exact-version request with Open VSX's latest
@@ -248,7 +299,7 @@ def download_marketplace_vsix(
                 handle.truncate(0)
                 try:
                     _download_to_file(candidate_url, handle, max_bytes=max_bytes, timeout=timeout)
-                    downloaded_registry = "openvsx" if "open-vsx.org" in candidate_url else "vs-marketplace"
+                    downloaded_registry = exact_registry or ("openvsx" if "open-vsx.org" in candidate_url else "vs-marketplace")
                     if registry_out is not None:
                         registry_out.update({
                             "extension_id": resolved_id,
@@ -281,6 +332,7 @@ def download_marketplace_vsix(
     integrity_metadata_matches = (
         str(metadata.get("version") or "") == str(target_version)
         and not target_platform
+        and exact_registry is None
         and metadata.get("registry") == "vs-marketplace"
         and downloaded_registry == "vs-marketplace"
     )
@@ -798,7 +850,7 @@ def _fetch_marketplace_metadata(extension_id: str) -> tuple[dict[str, Any] | Non
     return _normalize_marketplace_extension(extension_id, extensions[0]), None
 
 
-def _fetch_openvsx_metadata(extension_id: str, version: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
+def _fetch_openvsx_metadata(extension_id: str, version: str | None = None, *, require_reported_identity: bool = False) -> tuple[dict[str, Any] | None, str | None]:
     publisher, name = extension_id.split(".", 1)
     version_path = f"/{quote(version, safe='')}" if version else ""
     try:
@@ -809,6 +861,9 @@ def _fetch_openvsx_metadata(extension_id: str, version: str | None = None) -> tu
         return None, str(exc)
     except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
         return None, str(exc)
+    if require_reported_identity and (not isinstance(raw, dict) or not isinstance(raw.get("namespace"), str)
+            or not isinstance(raw.get("name"), str) or (raw["namespace"] + "." + raw["name"]).lower() != extension_id.lower()):
+        return None, "Open VSX metadata did not report the exact requested identity."
     files = raw.get("files") if isinstance(raw.get("files"), dict) else {}
     return {
         "extension_id": extension_id,
