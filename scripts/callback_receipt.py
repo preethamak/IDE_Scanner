@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import gzip
+import io
 import json
 import os
 import re
@@ -8,12 +10,13 @@ import tempfile
 from pathlib import Path
 
 try:
-    from scripts.scan_generation import valid_generation_id, unique_json_object
+    from scripts.scan_generation import valid_generation_id, unique_json_object, parse_attempt
 except ModuleNotFoundError:  # direct script execution
-    from scan_generation import valid_generation_id, unique_json_object  # type: ignore[no-redef]
+    from scan_generation import valid_generation_id, unique_json_object, parse_attempt  # type: ignore[no-redef]
 
 RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v1"
-GENERATION_RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v2"
+GENERATION_RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v3"
+OLD_GENERATION_RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v2"
 KNOWN_SCAN_PURPOSES = frozenset({"public_intelligence", "benchmark", "user_request", "guest_trial", "team_badge"})
 JOB_RE = re.compile(r"^(?:candidate-)?[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
 TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
@@ -31,6 +34,10 @@ def bundle_digest(path: Path) -> str:
 
 def receipt_path(bundle_path: Path) -> Path:
     return bundle_path.with_suffix(".callback.json")
+
+
+def wire_path(bundle_path: Path) -> Path:
+    return bundle_path.with_suffix(".callback.gz")
 
 
 def write_callback_receipt(bundle_path: Path, job: dict[str, object], scanner_build: str = "") -> None:
@@ -52,6 +59,8 @@ def write_callback_receipt(bundle_path: Path, job: dict[str, object], scanner_bu
     if build and not BUILD_RE.fullmatch(build):
         raise ValueError("Invalid callback receipt scanner build")
     generation = job.get("scan_generation")
+    if "scan_attempt" in job and generation is None:
+        raise ValueError("Attempt-bearing receipt cannot use legacy mode")
     if "scan_generation" in job and (not valid_generation_id(generation) or not BUILD_RE.fullmatch(scanner_build)):
         raise ValueError("Invalid callback receipt generation or scanner build")
     payload = {
@@ -63,7 +72,30 @@ def write_callback_receipt(bundle_path: Path, job: dict[str, object], scanner_bu
         "bundle_sha256": bundle_digest(bundle_path),
     }
     if generation is not None:
-        payload["scan_generation"] = generation
+        try:
+            from scripts import callback_scan
+        except ModuleNotFoundError:
+            import callback_scan
+        attempt = parse_attempt(job.get("scan_attempt"))
+        if attempt["scanner_build"] != build:
+            raise ValueError("Fresh attempt and stored scanner build differ")
+        if bundle_path.stat().st_size > callback_scan.MAX_DECODED_CALLBACK_BYTES:
+            raise ValueError("Oversize fresh bundle")
+        with bundle_path.open("rb") as handle:
+            raw = handle.read(callback_scan.MAX_DECODED_CALLBACK_BYTES + 1)
+        if len(raw) > callback_scan.MAX_DECODED_CALLBACK_BYTES or hashlib.sha256(raw).hexdigest() != payload["bundle_sha256"]:
+            raise ValueError("Invalid or changed fresh bundle")
+        value = {"job_id": job_id, "target_platform": platform or None, "scan_generation": generation,
+                 "scan_attempt": attempt, "bundle": json.loads(raw, object_pairs_hook=unique_json_object)}
+        wire = callback_scan.encoded_payload(value)
+        payload.update(scan_generation=generation, scan_attempt=attempt, callback_sha256=hashlib.sha256(wire).hexdigest())
+        # Never regenerate or overwrite previously captured bytes. An incomplete pair fails closed.
+        if receipt_path(bundle_path).exists() or wire_path(bundle_path).exists():
+            raise ValueError("Fresh callback artifact already exists")
+        with wire_path(bundle_path).open("xb") as handle:
+            handle.write(wire)
+            handle.flush()
+            os.fsync(handle.fileno())
     path = receipt_path(bundle_path)
     temporary = None
     try:
@@ -117,11 +149,18 @@ def resolve_replay_contract(
             raise ValueError("Invalid callback receipt") from error
         keys = {"format", "job_id", "scan_purpose", "target_platform", "scanner_build", "bundle_sha256"}
         if scan_generation is not None:
-            keys.add("scan_generation")
+            keys.update(("scan_generation", "scan_attempt", "callback_sha256"))
         if not isinstance(payload, dict) or set(payload) != keys:
             raise ValueError("Callback receipt generation or shape is invalid")
-        if scan_generation is not None and payload.get("scan_generation") != scan_generation:
-            raise ValueError("Callback receipt does not match the selected generation")
+        if scan_generation is not None:
+            if payload.get("scan_generation") != scan_generation:
+                raise ValueError("Callback receipt does not match the selected generation")
+            try:
+                attempt = parse_attempt(payload.get("scan_attempt"))
+            except RuntimeError as error:
+                raise ValueError("Invalid receipt attempt") from error
+            if attempt["scanner_build"] != payload["scanner_build"] or not isinstance(payload["callback_sha256"], str) or not DIGEST_RE.fullmatch(payload["callback_sha256"]):
+                raise ValueError("Invalid receipt attempt or digest")
         original_purpose = payload["scan_purpose"]
         original_platform = payload["target_platform"]
         build = payload["scanner_build"]
@@ -164,5 +203,34 @@ def reject_fresh_receipt_in_legacy(bundle_path: Path) -> None:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    if isinstance(payload, dict) and ("scan_generation" in payload or payload.get("format") == GENERATION_RECEIPT_FORMAT):
+    if isinstance(payload, dict) and ("scan_generation" in payload or payload.get("format") in (GENERATION_RECEIPT_FORMAT, OLD_GENERATION_RECEIPT_FORMAT) or "scan_attempt" in payload):
         raise ValueError("A generation-bound callback receipt cannot be replayed in legacy mode")
+
+
+def read_fresh_wire(bundle_path: Path, job_id: str, generation: str, bundle_content: bytes, scanner_build: str | None, purpose: str, platform: str, max_bytes: int) -> bytes:
+    resolve_replay_contract(bundle_path, job_id, purpose, platform, scan_generation=generation,
+                            bundle_content=bundle_content, scanner_build=scanner_build)
+    receipt = json.loads(receipt_path(bundle_path).read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
+    path = wire_path(bundle_path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > max_bytes:
+        raise ValueError("Missing or invalid immutable callback bytes")
+    with path.open("rb") as handle:
+        wire = handle.read(max_bytes + 1)
+    if len(wire) > max_bytes or hashlib.sha256(wire).hexdigest() != receipt["callback_sha256"]:
+        raise ValueError("Callback body differs from receipt digest")
+    # Bind decoded bytes back to the validated metadata and original bundle.
+    try:
+        from scripts import callback_scan
+    except ModuleNotFoundError:
+        import callback_scan
+    with gzip.GzipFile(fileobj=io.BytesIO(wire)) as handle:
+        decoded = handle.read(callback_scan.MAX_DECODED_CALLBACK_BYTES + 1)
+    if len(decoded) > callback_scan.MAX_DECODED_CALLBACK_BYTES:
+        raise ValueError("Oversize callback envelope")
+    from_wire = json.loads(decoded, object_pairs_hook=unique_json_object)
+    expected = {"job_id": job_id, "target_platform": receipt["target_platform"] or None,
+                "scan_generation": generation, "scan_attempt": receipt["scan_attempt"],
+                "bundle": json.loads(bundle_content, object_pairs_hook=unique_json_object)}
+    if from_wire != expected:
+        raise ValueError("Callback envelope differs from exact receipt")
+    return wire
