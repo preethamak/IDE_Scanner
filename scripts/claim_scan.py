@@ -53,6 +53,7 @@ def main() -> int:
             outputs["scan_purpose"] = purpose
         if generation is not None:
             outputs["scan_generation"] = generation
+            outputs["scan_attempt"] = json.dumps(scan_generation.parse_attempt(job["scan_attempt"]), separators=(",", ":"))
         write_outputs(outputs)
         print(f"Claimed {job['extension_id']}@{job['version']} from {claim_url}")
         return 0
@@ -86,6 +87,10 @@ def claim_job(
         "github_sha": os.environ.get("SCAN_GITHUB_SHA") or None,
     }
     if generation is not None:
+        run = payload["github_run_id"]
+        if not isinstance(run, str) or not re.fullmatch(r"[1-9][0-9]{0,15}", run):
+            raise scan_generation.GenerationProtocolError("Fresh claim requires canonical run identity.")
+        scan_generation.parse_attempt({"attempt_count": 1, "runner_id": payload["runner_id"], "github_run_id": int(run), "scanner_build": payload["github_sha"]})
         payload["scan_generation"] = generation
     validate_endpoint_url(claim_url, label="scan claim URL")
     request = urllib.request.Request(
@@ -109,6 +114,8 @@ def claim_job(
             job = (scan_generation.read_control_json(response, claim_url)
                    if generation is not None else json.loads(response.read().decode()))
             scan_generation.validate_claim(job, generation, payload["job_id"])
+            if generation is not None:
+                scan_generation.validate_claim_attempt(job, payload)
             return job
     except urllib.error.HTTPError as error:
         if generation is not None:
