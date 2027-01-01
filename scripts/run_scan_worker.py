@@ -206,7 +206,9 @@ def run_scan(job: dict[str, object], bundle_path: Path, *, timeout_seconds: int 
     # not persist it for public cohorts or benchmark artifacts.
     if str(job.get("scan_purpose") or "user_request") not in {"public_intelligence", "benchmark"}:
         command.append("--include-raw-evidence")
-    if target_platform:
+    if generation is not None:
+        command.extend(["--exact-registry", str(job["registry"])])
+    if target_platform and not (generation is not None and job["registry"] == "openvsx"):
         command.extend(["--target-platform", target_platform])
 
     environment = os.environ.copy()
@@ -274,6 +276,9 @@ def bundle_has_immutable_identity(bundle_path: Path, job: dict[str, object]) -> 
     version = str(detail.get("version") or identity.get("version") or "").strip()
     expected_extension_id = str(job.get("extension_id") or "").strip()
     expected_version = str(job.get("version") or "").strip()
+    if scan_generation.configured_generation() is not None:
+        if identity.get("registry") != job.get("registry") or identity.get("target_platform") != job.get("target_platform"):
+            return False
     return (
         bool(SHA256_RE.fullmatch(artifact_sha256))
         and bool(extension_id)
