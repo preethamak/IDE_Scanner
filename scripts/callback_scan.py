@@ -221,6 +221,10 @@ def validate_fresh_callback_payload(payload: bytes, generation: str) -> None:
         attempt = scan_generation.parse_attempt(value.get("scan_attempt"))
         if "SCAN_ATTEMPT_JSON" in os.environ and scan_generation.attempt_from_environment() != attempt:
             raise ValueError("Wrong callback attempt context")
+        if "bundle" in value:
+            request = scan_generation.parse_provider_request(value.get("provider_request"))
+            if request["target_platform"] != value.get("target_platform") or not scan_generation.provider_bundle_matches(value["bundle"], request):
+                raise ValueError("Fresh callback provider request differs from bundle")
         if (
             not isinstance(value, dict)
             or value.get("job_id") != os.environ.get("SCAN_JOB_ID")

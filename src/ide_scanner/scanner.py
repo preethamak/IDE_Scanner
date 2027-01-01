@@ -326,7 +326,10 @@ def scan_targets(
     artifact_sha256: str | None = None,
     dynamic_runtime: bool = False,
     runtime_timeout_seconds: int = 15,
+    marketplace_exact_registry: str | None = None,
 ) -> dict[str, Any]:
+    if marketplace_exact_registry is not None and (len(marketplace_scan_ids or []) != 1 or not marketplace_version or paths or extension_ids or include_fixtures or all_local or artifact_url or artifact_sha256 or scan_related_marketplace_extensions or expand_extension_relationships or registry_snapshot_file):
+        raise ValueError("Exact registry selection requires one pinned extension and no other acquisition")
     if not 1 <= jobs <= 32:
         raise ValueError("jobs must be between 1 and 32")
     if not 1 <= runtime_timeout_seconds <= 300:
@@ -337,6 +340,7 @@ def scan_targets(
         marketplace_scan_ids=marketplace_scan_ids,
         marketplace_version=marketplace_version,
         marketplace_target_platform=marketplace_target_platform,
+        marketplace_exact_registry=marketplace_exact_registry,
         scan_related_marketplace_extensions=scan_related_marketplace_extensions,
         expand_extension_relationships=expand_extension_relationships,
         max_related_extensions=max_related_extensions,
@@ -429,6 +433,7 @@ def _scan_request(
             identifier,
             version=request.marketplace_version,
             target_platform=request.marketplace_target_platform,
+            **({"exact_registry": request.marketplace_exact_registry} if request.marketplace_exact_registry is not None else {}),
             known_bad_hashes=known_bad_hashes,
             artifact_store=marketplace_artifact_store,
             dynamic_runtime=request.dynamic_runtime,
@@ -465,7 +470,7 @@ def _scan_request(
     _apply_sandbox_observations(extensions, sandbox_bundle["extensions"])
     _apply_sandbox_provider(extensions, sandbox_bundle)
     registry = replayed_registry or _capture_registry_snapshot(
-        enrich_registry(extensions, online=request.online),
+        enrich_registry(extensions, online=request.online, **({"exact_registry": request.marketplace_exact_registry} if request.marketplace_exact_registry is not None else {})),
         source="live",
     )
     _apply_registry_findings(extensions, registry["findings"])
@@ -487,6 +492,8 @@ def _scan_request(
                 "error_count": 1,
                 "required": True,
             }
+        if request.marketplace_exact_registry == "openvsx":
+            providers["registry_reputation"] = {"provider": "registry_reputation", "status": "unavailable", "error": "Provider-qualified Open VSX reputation unavailable; Marketplace reputation omitted.", "required": False}
         providers["dependency_intelligence"] = {
             "provider": "dependency_intelligence",
             "status": "completed" if registry_enabled and not dependency_errors else "failed" if registry_enabled else "unavailable",
@@ -1420,6 +1427,7 @@ def scan_marketplace_extension(
     dynamic_runtime: bool = False,
     runtime_timeout_seconds: int = 15,
     runtime_bundle: dict[str, Any] | None = None,
+    exact_registry: str | None = None,
 ) -> ExtensionReport:
     """Acquire an exact marketplace artifact and analyze it.
 
@@ -1429,6 +1437,8 @@ def scan_marketplace_extension(
     recorded as policy-gated/not-applicable instead of being forced through a
     meaningless default entrypoint.
     """
+    if exact_registry is not None and (not isinstance(identifier, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*\.[a-z0-9][a-z0-9_.-]*", identifier)):
+        return _marketplace_error_extension(identifier, "Exact registry requires a canonical lower-case extension ID.")
     try:
         resolved_id = parse_marketplace_reference(identifier)
     except MarketplaceDownloadError as exc:
@@ -1441,6 +1451,7 @@ def scan_marketplace_extension(
             version=version,
             target_platform=target_platform,
             registry_out=registry_source,
+            **({"exact_registry": exact_registry} if exact_registry is not None else {}),
         )
     except MarketplaceDownloadError as exc:
         return _marketplace_error_extension(resolved_id, str(exc))
@@ -1551,16 +1562,22 @@ def scan_marketplace_extension(
             f"Registry returned {actual} while {expected} was requested; result rejected.",
         )
 
+    if exact_registry is not None and registry_source.get("registry") != exact_registry:
+        return _marketplace_error_extension(resolved_id, "Selected registry did not supply the reported acquisition route.")
     report.source = registry_source.get("registry", "marketplace")
     report.install_path = f"{report.source}:{resolved_id}"
     report.artifact_identity.update({
         "registry": report.source,
-        "artifact_origin": f"{report.source}_original",
-        "original_registry_artifact": True,
+        "artifact_origin": f"{report.source}_original" if exact_registry is None else "archive_artifact",
+        "original_registry_artifact": exact_registry is None,
         "target_platform": registry_source.get("target_platform", target_platform or ""),
         "preserved": stored is not None,
     })
-    report.artifact_inventory["artifact_origin"] = f"{report.source}_original"
+    if exact_registry is not None:
+        # Requested logical slot is routing context, not platform-byte evidence.
+        report.artifact_identity["requested_registry"] = exact_registry
+        report.artifact_identity["requested_target_platform"] = "universal" if exact_registry == "openvsx" else target_platform or ""
+    report.artifact_inventory["artifact_origin"] = f"{report.source}_original" if exact_registry is None else "archive_artifact"
     _apply_marketplace_integrity(report, registry_source)
     if stored is not None:
         storage = {

@@ -53,6 +53,7 @@ def main() -> int:
             outputs["scan_purpose"] = purpose
         if generation is not None:
             outputs["scan_generation"] = generation
+            outputs["registry"] = str(job["registry"])
             outputs["scan_attempt"] = json.dumps(scan_generation.parse_attempt(job["scan_attempt"]), separators=(",", ":"))
         write_outputs(outputs)
         print(f"Claimed {job['extension_id']}@{job['version']} from {claim_url}")

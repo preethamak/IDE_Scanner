@@ -37,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("--jobs", type=int, default=1, help="Scan local artifacts in parallel with 1-32 worker processes.")
     scan.add_argument("--extension-id", "--marketplace", dest="extension_id", action="append", default=[], help="Extension identifier to check against online registries.")
     scan.add_argument("--version", help="Pin one Marketplace extension scan to an exact published version.")
+    scan.add_argument("--exact-registry", choices=["vs-marketplace", "openvsx"], help="Explicit provider selection for a single pinned release; does not establish provenance.")
     scan.add_argument("--target-platform", help="Pin a Marketplace artifact variant, for example darwin-x64.")
     scan.add_argument("--scan-related", action="store_true", help="Also acquire and scan declared Marketplace extensionPack and extensionDependencies targets, one hop only.")
 
@@ -305,6 +306,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "scan":
         if args.version and len(args.extension_id) != 1:
             parser.error("scan --version requires exactly one --extension-id")
+        if args.exact_registry and (len(args.extension_id) != 1 or not args.version or args.path or args.fixtures or args.installed or args.artifact_url or args.scan_related or args.expand_extension_relationships):
+            parser.error("scan --exact-registry requires one pinned extension and no other acquisition")
         if args.target_platform and len(args.extension_id) != 1:
             parser.error("scan --target-platform requires exactly one --extension-id")
         if bool(args.artifact_url) != bool(args.artifact_sha256):
@@ -322,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
             marketplace_scan_ids=args.extension_id,
             marketplace_version=args.version,
             marketplace_target_platform=args.target_platform,
+            **({"marketplace_exact_registry": args.exact_registry} if args.exact_registry else {}),
             scan_related_marketplace_extensions=args.scan_related,
 
             expand_extension_relationships=args.expand_extension_relationships,

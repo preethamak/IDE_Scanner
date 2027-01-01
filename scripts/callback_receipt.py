@@ -10,12 +10,12 @@ import tempfile
 from pathlib import Path
 
 try:
-    from scripts.scan_generation import valid_generation_id, unique_json_object, parse_attempt
+    from scripts.scan_generation import valid_generation_id, unique_json_object, parse_attempt, provider_request_from_claim, parse_provider_request, provider_bundle_matches
 except ModuleNotFoundError:  # direct script execution
-    from scan_generation import valid_generation_id, unique_json_object, parse_attempt  # type: ignore[no-redef]
+    from scan_generation import valid_generation_id, unique_json_object, parse_attempt, provider_request_from_claim, parse_provider_request, provider_bundle_matches  # type: ignore[no-redef]
 
 RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v1"
-GENERATION_RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v3"
+GENERATION_RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v4"
 OLD_GENERATION_RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v2"
 KNOWN_SCAN_PURPOSES = frozenset({"public_intelligence", "benchmark", "user_request", "guest_trial", "team_badge"})
 JOB_RE = re.compile(r"^(?:candidate-)?[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
@@ -85,10 +85,14 @@ def write_callback_receipt(bundle_path: Path, job: dict[str, object], scanner_bu
             raw = handle.read(callback_scan.MAX_DECODED_CALLBACK_BYTES + 1)
         if len(raw) > callback_scan.MAX_DECODED_CALLBACK_BYTES or hashlib.sha256(raw).hexdigest() != payload["bundle_sha256"]:
             raise ValueError("Invalid or changed fresh bundle")
+        provider_request = provider_request_from_claim(job)
+        bundle = json.loads(raw, object_pairs_hook=unique_json_object)
+        if not provider_bundle_matches(bundle, provider_request):
+            raise ValueError("Fresh bundle differs from provider-qualified claim")
         value = {"job_id": job_id, "target_platform": platform or None, "scan_generation": generation,
-                 "scan_attempt": attempt, "bundle": json.loads(raw, object_pairs_hook=unique_json_object)}
+                 "scan_attempt": attempt, "provider_request": provider_request, "bundle": bundle}
         wire = callback_scan.encoded_payload(value)
-        payload.update(scan_generation=generation, scan_attempt=attempt, callback_sha256=hashlib.sha256(wire).hexdigest())
+        payload.update(scan_generation=generation, scan_attempt=attempt, provider_request=provider_request, callback_sha256=hashlib.sha256(wire).hexdigest())
         # Never regenerate or overwrite previously captured bytes. An incomplete pair fails closed.
         if receipt_path(bundle_path).exists() or wire_path(bundle_path).exists():
             raise ValueError("Fresh callback artifact already exists")
@@ -162,7 +166,7 @@ def resolve_replay_contract(
             raise ValueError("Invalid callback receipt") from error
         keys = {"format", "job_id", "scan_purpose", "target_platform", "scanner_build", "bundle_sha256"}
         if scan_generation is not None:
-            keys.update(("scan_generation", "scan_attempt", "callback_sha256"))
+            keys.update(("scan_generation", "scan_attempt", "provider_request", "callback_sha256"))
         if not isinstance(payload, dict) or set(payload) != keys:
             raise ValueError("Callback receipt generation or shape is invalid")
         if scan_generation is not None:
@@ -170,6 +174,9 @@ def resolve_replay_contract(
                 raise ValueError("Callback receipt does not match the selected generation")
             try:
                 attempt = parse_attempt(payload.get("scan_attempt"))
+                request = parse_provider_request(payload.get("provider_request"))
+                if request["target_platform"] != payload.get("target_platform"):
+                    raise ValueError("Provider request platform differs from receipt")
             except RuntimeError as error:
                 raise ValueError("Invalid receipt attempt") from error
             if attempt["scanner_build"] != payload["scanner_build"] or not isinstance(payload["callback_sha256"], str) or not DIGEST_RE.fullmatch(payload["callback_sha256"]):
@@ -216,7 +223,7 @@ def reject_fresh_receipt_in_legacy(bundle_path: Path) -> None:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    if isinstance(payload, dict) and ("scan_generation" in payload or payload.get("format") in (GENERATION_RECEIPT_FORMAT, OLD_GENERATION_RECEIPT_FORMAT) or "scan_attempt" in payload):
+    if isinstance(payload, dict) and ("scan_generation" in payload or payload.get("format") in (GENERATION_RECEIPT_FORMAT, OLD_GENERATION_RECEIPT_FORMAT, "abscissa-scanner-callback-receipt-v3") or "scan_attempt" in payload or "provider_request" in payload):
         raise ValueError("A generation-bound callback receipt cannot be replayed in legacy mode")
 
 
@@ -242,9 +249,12 @@ def read_fresh_wire(bundle_path: Path, job_id: str, generation: str, bundle_cont
     if len(decoded) > callback_scan.MAX_DECODED_CALLBACK_BYTES:
         raise ValueError("Oversize callback envelope")
     from_wire = json.loads(decoded, object_pairs_hook=unique_json_object)
+    bundle = json.loads(bundle_content, object_pairs_hook=unique_json_object)
+    if not provider_bundle_matches(bundle, receipt["provider_request"]):
+        raise ValueError("Provider request differs from captured bundle")
     expected = {"job_id": job_id, "target_platform": receipt["target_platform"] or None,
                 "scan_generation": generation, "scan_attempt": receipt["scan_attempt"],
-                "bundle": json.loads(bundle_content, object_pairs_hook=unique_json_object)}
+                "provider_request": receipt["provider_request"], "bundle": bundle}
     if from_wire != expected:
         raise ValueError("Callback envelope differs from exact receipt")
     return wire

@@ -75,10 +75,14 @@ def environment(**updates):
 def claimed(**updates):
     return {
         "id": JOB, "extension_id": "publisher.extension", "version": "1.0.0",
-        "scan_purpose": "public_intelligence", "target_platform": "linux-x64",
+        "scan_purpose": "public_intelligence", "target_platform": "linux-x64", "registry": "vs-marketplace",
         "callback_url": ENDPOINTS["callback"], "scan_generation": GEN, "scan_attempt": ATTEMPT,
         **updates,
     }
+
+
+def fixture_bundle():
+    return {"extensions": [{"extension_id": "publisher.extension", "version": "1.0.0", "artifact_identity": {"sha256": "a"*64, "registry": "vs-marketplace", "requested_registry": "vs-marketplace", "requested_target_platform": "linux-x64", "original_registry_artifact": False}}]}
 
 
 def enqueued(**updates):
@@ -150,6 +154,10 @@ class GenerationTransportTests(unittest.TestCase):
         cases = [
             Response(ENDPOINTS["claim"], {k: v for k, v in claimed().items() if k not in ("scan_generation", "scan_attempt")}),
             Response(ENDPOINTS["claim"], claimed(scan_attempt=None)),
+            Response(ENDPOINTS["claim"], claimed(registry=None)),
+            Response(ENDPOINTS["claim"], claimed(registry="openvsx")),
+            Response(ENDPOINTS["claim"], claimed(extension_id="Publisher.extension")),
+            Response(ENDPOINTS["claim"], claimed(target_platform="")),
             Response(ENDPOINTS["claim"], claimed(scan_attempt={**ATTEMPT, "attempt_count": True})),
             Response(ENDPOINTS["claim"], claimed(scan_attempt={**ATTEMPT, "runner_id": "wrong"})),
             Response(ENDPOINTS["claim"], claimed(scan_attempt={**ATTEMPT, "github_run_id": 8})),
@@ -324,6 +332,15 @@ class GenerationTransportTests(unittest.TestCase):
             with self.assertRaises(scan_generation.GenerationProtocolError):
                 callback_scan.submit_callback(gzip.compress(json.dumps({"job_id": JOB, "scan_attempt": None, "error": "fixture"}).encode()))
             open_url.assert_not_called()
+        with patch.dict(os.environ, env, clear=True), patch("urllib.request.urlopen") as open_url:
+            with self.assertRaises(scan_generation.GenerationProtocolError):
+                callback_scan.submit_callback(gzip.compress(json.dumps({"job_id": JOB, "provider_request": None, "error": "fixture"}).encode()))
+            open_url.assert_not_called()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "bundle.json"; path.write_text("{}")
+            callback_receipt.receipt_path(path).write_text(json.dumps({"provider_request": None}))
+            with self.assertRaises(ValueError):
+                callback_receipt.reject_fresh_receipt_in_legacy(path)
         # Omitted-field, valid legacy bytes still sign and send unchanged.
         payload = gzip.compress(json.dumps({"job_id": JOB, "error": "fixture"}).encode())
         with patch.dict(os.environ, env, clear=True), patch(
@@ -349,6 +366,18 @@ class GenerationTransportTests(unittest.TestCase):
                 claim_scan.main()
             open_url.assert_not_called()
 
+    def test_fresh_worker_uses_provider_and_maps_openvsx_logical_slot(self):
+        for registry, platform, expected in [("vs-marketplace", "linux-x64", "linux-x64"), ("openvsx", "universal", None)]:
+            with self.subTest(registry=registry), patch.dict(os.environ, environment(IDE_SCANNER_ARTIFACT_STORE="/synthetic"), clear=True), patch.object(run_scan_worker, "isolated_worker_command", side_effect=lambda command: command), patch.object(run_scan_worker.subprocess, "Popen") as popen:
+                popen.return_value.wait.return_value = 1
+                self.assertFalse(run_scan_worker.run_scan(claimed(registry=registry, target_platform=platform), Path("/synthetic/bundle.json")))
+                command = popen.call_args.args[0]
+                self.assertEqual(command[command.index("--exact-registry")+1], registry)
+                if expected is None:
+                    self.assertNotIn("--target-platform", command)
+                else:
+                    self.assertEqual(command[command.index("--target-platform")+1], expected)
+
     def test_fresh_acquisition_child_does_not_receive_control_plane_secrets(self):
         with patch.dict(os.environ, environment(IDE_SCANNER_ARTIFACT_STORE="/synthetic"), clear=True), patch.object(
             run_scan_worker.subprocess, "Popen"
@@ -365,7 +394,7 @@ class GenerationReceiptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             def fake_scan(_job, bundle, **_opts):
-                bundle.write_text('{"extensions":[]}', encoding="utf-8")
+                bundle.write_text(json.dumps(fixture_bundle()), encoding="utf-8")
                 return True
             with patch.dict(os.environ, environment(IDE_SCANNER_WORKER_ARTIFACTS=tmp), clear=True), patch.object(
                 run_scan_worker, "require_runtime_preflight"
@@ -379,7 +408,8 @@ class GenerationReceiptTests(unittest.TestCase):
                 self.assertEqual(open_url.call_count, 2)
                 wrapper = json.loads(gzip.decompress(open_url.call_args_list[1].args[0].data))
                 self.assertEqual(wrapper["scan_generation"], GEN)
-                self.assertEqual(wrapper["bundle"], {"extensions": []})
+                self.assertEqual(wrapper["bundle"], fixture_bundle())
+                self.assertEqual(wrapper["provider_request"], scan_generation.provider_request_from_claim(claimed()))
                 self.assertEqual(wrapper["scan_attempt"], WORKER_ATTEMPT)
                 original_wire = open_url.call_args_list[1].args[0].data
             bundle = root / (JOB + "-attempt-1.json")
@@ -407,6 +437,11 @@ class GenerationReceiptTests(unittest.TestCase):
                 with self.assertRaises(scan_generation.GenerationProtocolError):
                     callback_scan.main([str(bundle)])
                 open_url.assert_not_called()
+            receipt_path.write_text(json.dumps({**receipt, "provider_request": {**receipt["provider_request"], "registry": "openvsx", "target_platform": "universal"}}))
+            with patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as request:
+                with self.assertRaises(scan_generation.GenerationProtocolError):
+                    callback_scan.main([str(bundle)])
+                request.assert_not_called()
             receipt_path.write_bytes(original_receipt)
             wire_path = callback_receipt.wire_path(bundle)
             wire_path.write_bytes(original_wire + b"x")
@@ -430,7 +465,7 @@ class GenerationReceiptTests(unittest.TestCase):
     def test_fresh_replay_requires_original_receipt_and_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp) / (JOB + ".json")
-            bundle.write_text('{"extensions":[]}', encoding="utf-8")
+            bundle.write_text(json.dumps(fixture_bundle()), encoding="utf-8")
             with patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as open_url:
                 with self.assertRaises(ValueError):
                     replay_scan_callback.main([str(bundle)])
