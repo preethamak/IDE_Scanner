@@ -108,6 +108,16 @@ def write_callback_receipt(bundle_path: Path, job: dict[str, object], scanner_bu
             temporary.unlink()
 
 
+def _receipt_snapshot(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+        raise ValueError("Invalid callback receipt")
+    with path.open("rb") as handle:
+        raw = handle.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("Oversize callback receipt")
+    return raw
+
+
 def resolve_replay_contract(
     bundle_path: Path,
     job_id: str,
@@ -117,6 +127,7 @@ def resolve_replay_contract(
     scan_generation: str | None = None,
     bundle_content: bytes | None = None,
     scanner_build: str | None = None,
+    *, _captured_receipt: bytes | None = None,
 ) -> tuple[str, str]:
     """Return original scan purpose/platform only after receipt parity.
 
@@ -143,7 +154,9 @@ def resolve_replay_contract(
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
             raise ValueError("Invalid callback receipt")
         try:
-            raw = path.read_text(encoding="utf-8")
+            raw = _receipt_snapshot(path) if _captured_receipt is None else _captured_receipt
+            if len(raw) > 4096:
+                raise ValueError("Oversize callback receipt")
             payload = json.loads(raw, object_pairs_hook=unique_json_object) if scan_generation is not None else json.loads(raw)
         except (OSError, ValueError) as error:
             raise ValueError("Invalid callback receipt") from error
@@ -208,9 +221,10 @@ def reject_fresh_receipt_in_legacy(bundle_path: Path) -> None:
 
 
 def read_fresh_wire(bundle_path: Path, job_id: str, generation: str, bundle_content: bytes, scanner_build: str | None, purpose: str, platform: str, max_bytes: int) -> bytes:
+    snapshot = _receipt_snapshot(receipt_path(bundle_path))
     resolve_replay_contract(bundle_path, job_id, purpose, platform, scan_generation=generation,
-                            bundle_content=bundle_content, scanner_build=scanner_build)
-    receipt = json.loads(receipt_path(bundle_path).read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
+                            bundle_content=bundle_content, scanner_build=scanner_build, _captured_receipt=snapshot)
+    receipt = json.loads(snapshot, object_pairs_hook=unique_json_object)
     path = wire_path(bundle_path)
     if path.is_symlink() or not path.is_file() or path.stat().st_size > max_bytes:
         raise ValueError("Missing or invalid immutable callback bytes")
