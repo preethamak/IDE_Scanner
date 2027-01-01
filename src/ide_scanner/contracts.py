@@ -15,7 +15,6 @@ class ScanRequest:
     marketplace_scan_ids: tuple[str, ...] = ()
     marketplace_version: str | None = None
     marketplace_target_platform: str | None = None
-    marketplace_exact_registry: str | None = None
     scan_related_marketplace_extensions: bool = False
 
     expand_extension_relationships: bool = False
@@ -36,6 +35,7 @@ class ScanRequest:
     runtime_timeout_seconds: int = 15
     include_posture: bool = True
     required_providers: frozenset[str] = frozenset()
+    marketplace_exact_registry: str | None = None
 
     @classmethod
     def create(
