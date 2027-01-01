@@ -184,6 +184,12 @@ def download_marketplace_vsix(
     Caller owns the returned path and is responsible for deleting it."""
     max_bytes = _bounded_positive_env("IDE_SCANNER_MAX_VSIX_BYTES", MAX_VSIX_DOWNLOAD_BYTES, MAX_CONFIGURED_VSIX_DOWNLOAD_BYTES) if max_bytes is None else max_bytes
     timeout = _bounded_positive_env("IDE_SCANNER_VSIX_DOWNLOAD_TIMEOUT", VSIX_DOWNLOAD_TIMEOUT, 600) if timeout is None else timeout
+    if exact_registry is not None:
+        if (not isinstance(extension_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*\.[a-z0-9][a-z0-9_.-]*", extension_id)
+                or (target_platform is not None and (not isinstance(target_platform, str) or not TARGET_PLATFORM_RE.fullmatch(target_platform)))):
+            raise MarketplaceDownloadError("Exact registry acquisition requires canonical extension and platform identities.")
+        if registry_out:
+            raise MarketplaceDownloadError("Exact registry acquisition requires a fresh observation dictionary.")
     resolved_id = parse_marketplace_reference(extension_id)
     target_platform = str(target_platform or "").strip().lower() or None
     if target_platform and not TARGET_PLATFORM_RE.fullmatch(target_platform):
