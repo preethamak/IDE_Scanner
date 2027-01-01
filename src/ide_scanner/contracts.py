@@ -15,6 +15,7 @@ class ScanRequest:
     marketplace_scan_ids: tuple[str, ...] = ()
     marketplace_version: str | None = None
     marketplace_target_platform: str | None = None
+    marketplace_exact_registry: str | None = None
     scan_related_marketplace_extensions: bool = False
 
     expand_extension_relationships: bool = False
@@ -45,6 +46,7 @@ class ScanRequest:
         marketplace_scan_ids: list[str] | None = None,
         marketplace_version: str | None = None,
         marketplace_target_platform: str | None = None,
+        marketplace_exact_registry: str | None = None,
         scan_related_marketplace_extensions: bool = False,
 
         expand_extension_relationships: bool = False,
@@ -72,6 +74,7 @@ class ScanRequest:
             marketplace_scan_ids=tuple(marketplace_scan_ids or ()),
             marketplace_version=marketplace_version,
             marketplace_target_platform=marketplace_target_platform,
+            marketplace_exact_registry=marketplace_exact_registry,
             scan_related_marketplace_extensions=scan_related_marketplace_extensions,
 
             expand_extension_relationships=expand_extension_relationships,
