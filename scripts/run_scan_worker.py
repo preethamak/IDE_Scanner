@@ -277,9 +277,7 @@ def bundle_has_immutable_identity(bundle_path: Path, job: dict[str, object]) -> 
     expected_extension_id = str(job.get("extension_id") or "").strip()
     expected_version = str(job.get("version") or "").strip()
     if scan_generation.configured_generation() is not None:
-        if (identity.get("registry") != job.get("registry") or identity.get("requested_registry") != job.get("registry")
-                or identity.get("requested_target_platform") != job.get("target_platform")
-                or identity.get("original_registry_artifact") is not False):
+        if not scan_generation.provider_bundle_matches(bundle, scan_generation.provider_request_from_claim(job)):
             return False
     return (
         bool(SHA256_RE.fullmatch(artifact_sha256))
