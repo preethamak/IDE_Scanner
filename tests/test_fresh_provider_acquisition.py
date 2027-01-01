@@ -13,8 +13,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ide_scanner.scanner import scan_marketplace_extension
-from scripts import run_scan_worker, scan_generation
-from ide_scanner import cli
+from scripts import run_scan_worker, scan_generation, callback_scan, callback_receipt
+from ide_scanner import cli, registry as registry_module
+from types import SimpleNamespace
 from io import BytesIO
 
 ENDPOINTS = scan_generation.ENDPOINTS
@@ -65,6 +66,26 @@ class FreshProviderTests(unittest.TestCase):
                 self.assertEqual(report.artifact_identity["target_platform"], platform or "")
                 self.assertFalse(report.artifact_identity["signature"]["verified"])
 
+    def test_openvsx_reputation_does_not_use_marketplace(self):
+        ext = SimpleNamespace(extension_id="publisher.extension", repository="")
+        with patch.object(registry_module, "_fetch_removed_packages") as removed, patch.object(registry_module, "_fetch_marketplace_metadata_many") as marketplace, patch.object(registry_module, "_check_osv_many", return_value=({}, [])), patch.object(registry_module, "_fetch_repository_metadata_many", return_value=({}, [])):
+            result = registry_module.enrich_registry([ext], online=True, exact_registry="openvsx")
+            removed.assert_not_called(); marketplace.assert_not_called()
+            self.assertEqual(result["findings"], [])
+            self.assertEqual(result["errors"][0]["source"], "openvsx-reputation")
+
+    def test_wrong_provider_bundle_rejected_before_network(self):
+        request = {"extension_id": "publisher.extension", "version": "1.0.0", "registry": "openvsx", "target_platform": "universal"}
+        bundle = {"extensions":[{"extension_id":"publisher.extension","version":"1.0.0","artifact_identity":{"sha256":"a"*64,"registry":"vs-marketplace","requested_registry":"vs-marketplace","requested_target_platform":"universal","original_registry_artifact":False}}]}
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as network:
+            path = Path(temp)/"report.json"; path.write_text(json.dumps(bundle))
+            with self.assertRaises(ValueError):
+                callback_receipt.write_callback_receipt(path, claimed(scan_attempt=WORKER_ATTEMPT, registry="openvsx", target_platform="universal"), "a"*40)
+            payload = callback_scan.encoded_payload({"job_id":JOB,"scan_generation":GEN,"scan_attempt":WORKER_ATTEMPT,"target_platform":"universal","provider_request":request,"bundle":bundle})
+            with self.assertRaises(scan_generation.GenerationProtocolError):
+                callback_scan.submit_callback(payload)
+            network.assert_not_called()
+
     def test_worker_signed_result_checks_claimed_provider_slot(self):
         with tempfile.TemporaryDirectory() as temp:
             def child(command, **kwargs):
@@ -80,4 +101,5 @@ class FreshProviderTests(unittest.TestCase):
                 body = json.loads(gzip.decompress(sent.data))
                 self.assertEqual(body["bundle"]["extensions"][0]["artifact_identity"]["requested_registry"], "openvsx")
                 self.assertEqual(body["target_platform"], "universal")
+                self.assertEqual(body["provider_request"], {"extension_id":"publisher.extension","version":"1.0.0","registry":"openvsx","target_platform":"universal"})
                 self.assertEqual(body["scan_attempt"], WORKER_ATTEMPT)
