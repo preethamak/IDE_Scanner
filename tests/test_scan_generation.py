@@ -319,6 +319,11 @@ class GenerationTransportTests(unittest.TestCase):
                 with self.assertRaises(scan_generation.GenerationProtocolError):
                     callback_scan.submit_callback(payload)
                 open_url.assert_not_called()
+        # Explicit attempt even without a generation is never legacy.
+        with patch.dict(os.environ, env, clear=True), patch("urllib.request.urlopen") as open_url:
+            with self.assertRaises(scan_generation.GenerationProtocolError):
+                callback_scan.submit_callback(gzip.compress(json.dumps({"job_id": JOB, "scan_attempt": None, "error": "fixture"}).encode()))
+            open_url.assert_not_called()
         # Omitted-field, valid legacy bytes still sign and send unchanged.
         payload = gzip.compress(json.dumps({"job_id": JOB, "error": "fixture"}).encode())
         with patch.dict(os.environ, env, clear=True), patch(
@@ -392,6 +397,17 @@ class GenerationReceiptTests(unittest.TestCase):
                 self.assertEqual(request.get_header("X-ide-scanner-signature"), hmac.new(
                     b"fixture-signature-not-real", request.data, hashlib.sha256
                 ).hexdigest())
+            receipt_path = callback_receipt.receipt_path(bundle)
+            original_receipt = receipt_path.read_bytes()
+            with patch.dict(os.environ, environment(), clear=True), patch.object(callback_receipt, "_receipt_snapshot", wraps=callback_receipt._receipt_snapshot) as read_receipt, patch("urllib.request.urlopen", return_value=Response(ENDPOINTS["callback"], {"scan_id": SCAN})):
+                self.assertEqual(callback_scan.main([str(bundle)]), 0)
+                read_receipt.assert_called_once()
+            receipt_path.write_text(json.dumps({**receipt, "scan_attempt": {**WORKER_ATTEMPT, "attempt_count": 2}}))
+            with patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as open_url:
+                with self.assertRaises(scan_generation.GenerationProtocolError):
+                    callback_scan.main([str(bundle)])
+                open_url.assert_not_called()
+            receipt_path.write_bytes(original_receipt)
             wire_path = callback_receipt.wire_path(bundle)
             wire_path.write_bytes(original_wire + b"x")
             with patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as open_url:
