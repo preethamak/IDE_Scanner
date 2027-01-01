@@ -75,7 +75,7 @@ def environment(**updates):
 def claimed(**updates):
     return {
         "id": JOB, "extension_id": "publisher.extension", "version": "1.0.0",
-        "scan_purpose": "public_intelligence", "target_platform": "linux-x64",
+        "scan_purpose": "public_intelligence", "target_platform": "linux-x64", "registry": "vs-marketplace",
         "callback_url": ENDPOINTS["callback"], "scan_generation": GEN, "scan_attempt": ATTEMPT,
         **updates,
     }
@@ -150,6 +150,10 @@ class GenerationTransportTests(unittest.TestCase):
         cases = [
             Response(ENDPOINTS["claim"], {k: v for k, v in claimed().items() if k not in ("scan_generation", "scan_attempt")}),
             Response(ENDPOINTS["claim"], claimed(scan_attempt=None)),
+            Response(ENDPOINTS["claim"], claimed(registry=None)),
+            Response(ENDPOINTS["claim"], claimed(registry="openvsx")),
+            Response(ENDPOINTS["claim"], claimed(extension_id="Publisher.extension")),
+            Response(ENDPOINTS["claim"], claimed(target_platform="")),
             Response(ENDPOINTS["claim"], claimed(scan_attempt={**ATTEMPT, "attempt_count": True})),
             Response(ENDPOINTS["claim"], claimed(scan_attempt={**ATTEMPT, "runner_id": "wrong"})),
             Response(ENDPOINTS["claim"], claimed(scan_attempt={**ATTEMPT, "github_run_id": 8})),
@@ -348,6 +352,18 @@ class GenerationTransportTests(unittest.TestCase):
             with self.assertRaises(scan_generation.GenerationProtocolError):
                 claim_scan.main()
             open_url.assert_not_called()
+
+    def test_fresh_worker_uses_provider_and_maps_openvsx_logical_slot(self):
+        for registry, platform, expected in [("vs-marketplace", "linux-x64", "linux-x64"), ("openvsx", "universal", None)]:
+            with self.subTest(registry=registry), patch.dict(os.environ, environment(IDE_SCANNER_ARTIFACT_STORE="/synthetic"), clear=True), patch.object(run_scan_worker, "isolated_worker_command", side_effect=lambda command: command), patch.object(run_scan_worker.subprocess, "Popen") as popen:
+                popen.return_value.wait.return_value = 1
+                self.assertFalse(run_scan_worker.run_scan(claimed(registry=registry, target_platform=platform), Path("/synthetic/bundle.json")))
+                command = popen.call_args.args[0]
+                self.assertEqual(command[command.index("--exact-registry")+1], registry)
+                if expected is None:
+                    self.assertNotIn("--target-platform", command)
+                else:
+                    self.assertEqual(command[command.index("--target-platform")+1], expected)
 
     def test_fresh_acquisition_child_does_not_receive_control_plane_secrets(self):
         with patch.dict(os.environ, environment(IDE_SCANNER_ARTIFACT_STORE="/synthetic"), clear=True), patch.object(
