@@ -96,3 +96,35 @@ authorized a web dispatch workflow; #238 keeps user/guest intake and old main
 scanner dispatch disabled. Verify the paired receiver, exact scanner release
 pin/holdout and storage/CPU/quota/cutover rollback. Keep production unaffected;
 no live canary, state mutation, merge or release is authorized here.
+
+
+## Provider-qualified acquisition groundwork (inactive)
+
+The optional `exact_registry` argument to `download_marketplace_vsix` selects
+exactly `vs-marketplace` or `openvsx`, requires a canonical lowercase bare ID
+and pinned version, checks registry-reported name/version, and prevents the
+legacy metadata and download fallback from crossing providers. Open VSX
+platform-qualified requests are rejected because the existing resolver does not
+select variants. **VS Marketplace currently exposes only its selected (usually
+latest) release in the normalized metadata.** The explicit path intentionally
+rejects historical versions when that metadata does not describe the requested
+version; it never substitutes the latest artifact.
+
+The explicit Marketplace path uses the official gallery package endpoint
+rather than trusting an arbitrary metadata asset URL. Open VSX requires an
+initial exact `open-vsx.org` HTTPS URL. The existing bounded public redirect
+handler is unchanged: a selected initial endpoint is not evidence of final
+provider origin. No cryptographic signature, exact platform, archive manifest
+or independent registry digest is asserted by this primitive. In particular,
+selected metadata's integrity properties cannot be applied to a different
+official download endpoint/variant. Output records that mismatch of scope
+without marking digest verification complete.
+
+A future caller must use the existing bounded archive identity checks
+(`scan_vsix` with expected ID/version), compare the actual package digest and
+platform to independent registry observations scoped to the exact selected
+bytes, and record a separately verified acquisition receipt linked to the
+claim attempt. The current claim has no provider field and neither the worker
+nor report callback uses this opt-in API. Do not enable the draft stack or use
+these synthetic transport tests as attestation. Legacy caller behavior is
+unchanged.
