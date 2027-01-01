@@ -328,7 +328,7 @@ def scan_targets(
     runtime_timeout_seconds: int = 15,
     marketplace_exact_registry: str | None = None,
 ) -> dict[str, Any]:
-    if marketplace_exact_registry is not None and (len(marketplace_scan_ids or []) != 1 or not marketplace_version or paths or extension_ids or include_fixtures or all_local or artifact_url or artifact_sha256 or scan_related_marketplace_extensions or expand_extension_relationships):
+    if marketplace_exact_registry is not None and (len(marketplace_scan_ids or []) != 1 or not marketplace_version or paths or extension_ids or include_fixtures or all_local or artifact_url or artifact_sha256 or scan_related_marketplace_extensions or expand_extension_relationships or registry_snapshot_file):
         raise ValueError("Exact registry selection requires one pinned extension and no other acquisition")
     if not 1 <= jobs <= 32:
         raise ValueError("jobs must be between 1 and 32")
@@ -470,7 +470,7 @@ def _scan_request(
     _apply_sandbox_observations(extensions, sandbox_bundle["extensions"])
     _apply_sandbox_provider(extensions, sandbox_bundle)
     registry = replayed_registry or _capture_registry_snapshot(
-        enrich_registry(extensions, online=request.online),
+        enrich_registry(extensions, online=request.online, **({"exact_registry": request.marketplace_exact_registry} if request.marketplace_exact_registry is not None else {})),
         source="live",
     )
     _apply_registry_findings(extensions, registry["findings"])
@@ -492,6 +492,8 @@ def _scan_request(
                 "error_count": 1,
                 "required": True,
             }
+        if request.marketplace_exact_registry == "openvsx":
+            providers["registry_reputation"] = {"provider": "registry_reputation", "status": "unavailable", "error": "Provider-qualified Open VSX reputation unavailable; Marketplace reputation omitted.", "required": False}
         providers["dependency_intelligence"] = {
             "provider": "dependency_intelligence",
             "status": "completed" if registry_enabled and not dependency_errors else "failed" if registry_enabled else "unavailable",
