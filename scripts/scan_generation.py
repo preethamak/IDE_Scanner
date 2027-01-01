@@ -185,7 +185,7 @@ def read_control_json(response, endpoint: str) -> dict[str, object]:
 
 def verify_generation_echo(payload: object, generation: str | None) -> None:
     if generation is None:
-        if isinstance(payload, dict) and ("scan_generation" in payload or "scan_attempt" in payload):
+        if isinstance(payload, dict) and ("scan_generation" in payload or "scan_attempt" in payload or "provider_request" in payload):
             raise GenerationProtocolError("Legacy scan response unexpectedly contains a generation identity.")
         return
     if not isinstance(payload, dict) or payload.get("scan_generation") != generation:
