@@ -142,6 +142,22 @@ class RegistryTests(unittest.TestCase):
                 marketplace.assert_not_called()
                 openvsx.assert_not_called()
 
+    def test_exact_registry_rejects_noncanonical_id_or_stale_observation(self) -> None:
+        for extension_id, platform, observation in (
+            ("Publisher.name", "linux-x64", {}),
+            ("publisher.name\n", "linux-x64", {}),
+            ("publisher.name", " Linux-x64 ", {}),
+            ("publisher.name", "", {}),
+            ("publisher.name", "linux-x64", {"sha256_verified": "true"}),
+        ):
+            with self.subTest(extension_id=extension_id, platform=platform), patch(
+                "ide_scanner.registry._fetch_marketplace_metadata"
+            ) as fetch:
+                with self.assertRaises(MarketplaceDownloadError):
+                    download_marketplace_vsix(extension_id, "1.2.3", platform,
+                                             registry_out=observation, exact_registry="vs-marketplace")
+                fetch.assert_not_called()
+
     def test_marketplace_downloader_rejects_private_or_non_https_urls(self) -> None:
         with self.assertRaisesRegex(MarketplaceDownloadError, "public HTTPS"):
             _download_to_file("http://127.0.0.1/extension.vsix", tempfile.TemporaryFile(), 1024, 5)
