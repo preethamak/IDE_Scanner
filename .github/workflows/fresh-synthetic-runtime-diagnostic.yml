@@ -1,0 +1,74 @@
+name: Fresh synthetic runtime diagnostic
+
+on:
+  pull_request:
+    branches:
+      - bison/fresh-canonical-bundle-producer
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  runtime-diagnostic:
+    # Only this particular owner-repo draft successor may start the diagnostic.
+    # Never run a fork, a ready-for-review PR, or the production queue.
+    if: >-
+      github.event.pull_request.draft == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'bison/fresh-isolated-runtime-diagnostic'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Setup may obtain the exact same tooling as the existing runtime smoke
+      # job. The synthetic scan itself is isolated from all runner networking.
+      - name: Install existing controlled runtime backend
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap strace
+          bwrap --version
+          strace --version
+      - name: Install scanner and analyzers
+        run: python -m pip install -e '.[analysis]'
+      - name: Generate genuine offline runtime callback
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          # Add an outer network namespace for the entire host diagnostic,
+          # including analyzer subprocesses. Drop to the normal runner user;
+          # the scanner still uses its unchanged inner Bubblewrap boundary.
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- env -i \
+            PATH="$PATH" HOME="$RUNNER_TEMP" PYTHONPATH=src:. PYTHONDONTWRITEBYTECODE=1 \
+            GUARDRAILS_RUNTIME_EXTERNAL_TRACE=1 GUARDRAILS_RUNTIME_BWRAP_SUDO=1 \
+            SEMGREP_SEND_METRICS=off \
+            "$(command -v python)" -B tests/fixtures/fresh_callback_cross_boundary/generate.py \
+            "$RUNNER_TEMP/fresh-runtime-diagnostic" --runtime-diagnostic
+      - name: Publish synthetic diagnostic fixture only
+        uses: actions/upload-artifact@v4
+        with:
+          name: fresh-runtime-diagnostic
+          path: |
+            ${{ runner.temp }}/fresh-runtime-diagnostic/original.vsix
+            ${{ runner.temp }}/fresh-runtime-diagnostic/wire.gz
+            ${{ runner.temp }}/fresh-runtime-diagnostic/signature.txt
+            ${{ runner.temp }}/fresh-runtime-diagnostic/fixture_hmac_key.txt
+            ${{ runner.temp }}/fresh-runtime-diagnostic/claim.json
+            ${{ runner.temp }}/fresh-runtime-diagnostic/runtime-preflight.json
+            ${{ runner.temp }}/fresh-runtime-diagnostic/runtime-summary.json
+          if-no-files-found: error
+          retention-days: 3
+      - name: Preserve failed preflight only
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fresh-runtime-preflight-failure
+          path: ${{ runner.temp }}/fresh-runtime-diagnostic/runtime-preflight.json
+          if-no-files-found: ignore
+          retention-days: 3
