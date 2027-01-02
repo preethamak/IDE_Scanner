@@ -82,7 +82,7 @@ def claimed(**updates):
 
 
 def fixture_bundle():
-    return {"extensions": [{"extension_id": "publisher.extension", "version": "1.0.0", "artifact_identity": {"sha256": "a"*64, "registry": "vs-marketplace", "requested_registry": "vs-marketplace", "requested_target_platform": "linux-x64", "original_registry_artifact": False}}]}
+    return {"extensions": [{"extension_id": "publisher.extension", "version": "1.0.0", "artifact_identity": {"extension_id": "publisher.extension", "version": "1.0.0", "target_platform": "linux-x64", "sha256": "a"*64, "registry": "vs-marketplace", "requested_registry": "vs-marketplace", "requested_target_platform": "linux-x64", "original_registry_artifact": False}}]}
 
 
 def enqueued(**updates):

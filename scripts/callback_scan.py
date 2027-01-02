@@ -145,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     if generation is not None:
         if not scan_generation.JOB_RE.fullmatch(value["job_id"]):
             raise scan_generation.GenerationProtocolError("Fresh callback job identity is invalid.")
+        value.pop("target_platform")
         value["scan_generation"] = generation
         if bundle_path is not None:
             if not bundle_path.is_file() or bundle_path.is_symlink() or bundle_path.stat().st_size > MAX_DECODED_CALLBACK_BYTES:
@@ -223,10 +224,12 @@ def validate_fresh_callback_payload(payload: bytes, generation: str) -> None:
             raise ValueError("Wrong callback attempt context")
         if "bundle" in value:
             request = scan_generation.parse_provider_request(value.get("provider_request"))
-            if request["target_platform"] != value.get("target_platform") or not scan_generation.provider_bundle_matches(value["bundle"], request):
+            if not scan_generation.provider_bundle_matches(value["bundle"], request):
                 raise ValueError("Fresh callback provider request differs from bundle")
+        expected_keys = {"job_id", "scan_generation", "scan_attempt"} | ({"bundle", "provider_request"} if "bundle" in value else {"error"})
         if (
             not isinstance(value, dict)
+            or set(value) != expected_keys
             or value.get("job_id") != os.environ.get("SCAN_JOB_ID")
             or not scan_generation.JOB_RE.fullmatch(str(value.get("job_id") or ""))
             or ("error" in value) == ("bundle" in value)

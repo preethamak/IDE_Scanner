@@ -128,3 +128,9 @@ claim attempt. The current claim has no provider field and neither the worker
 nor report callback uses this opt-in API. Do not enable the draft stack or use
 these synthetic transport tests as attestation. Legacy caller behavior is
 unchanged.
+
+## Parked canonical callback successor
+
+Fresh success wire shape is exactly `job_id`, `scan_generation`, `scan_attempt`, `provider_request`, `bundle`; failure is exactly `job_id`, `scan_generation`, `scan_attempt`, `error`. The redundant top-level target platform is legacy-only. Receipt v5 binds and replays those original compressed bytes; v4 and earlier fresh receipts are not regenerated or migrated. The local receipt still records target platform as replay context.
+
+Exact acquisition uses explicit logical `universal` without sending a native targetPlatform selector, and retains empty download-route metadata in `observed_transport_target_platform`. This is not observation of the archive platform. The report has canonical lowercase extension ID and exact logical registry/platform, with manifest-reported identity retained separately. `original_registry_artifact` remains false; neither request, transport route, checksum nor scanner signature establishes independent provider provenance. Map keys and duplicate outer fields must match. No activation, dispatch, workflow or release changes.
