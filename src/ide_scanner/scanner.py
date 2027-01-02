@@ -467,7 +467,7 @@ def _scan_request(
     sandbox_bundle = _load_sandbox_observation_bundle(request.sandbox_observations_file)
     if request.dynamic_runtime:
         sandbox_bundle = _merge_dynamic_runtime_bundle(sandbox_bundle, runtime_bundle)
-    _apply_sandbox_observations(extensions, sandbox_bundle["extensions"])
+    _apply_sandbox_observations(extensions, sandbox_bundle["extensions"], metadata=sandbox_bundle.get("metadata"))
     _apply_sandbox_provider(extensions, sandbox_bundle)
     registry = replayed_registry or _capture_registry_snapshot(
         enrich_registry(extensions, online=request.online, **({"exact_registry": request.marketplace_exact_registry} if request.marketplace_exact_registry is not None else {})),
@@ -1257,6 +1257,39 @@ def _runtime_observations_for_report(
         return []
     value = observations.get(report.extension_id, [])
     return value if isinstance(value, list) else []
+
+
+def _exact_fresh_runtime_attribution(
+    report: ExtensionReport,
+    observations: dict[str, list[dict[str, Any]]],
+    metadata: dict[str, Any],
+    instance_count: int,
+) -> bool:
+    """Validate the exact per-artifact observation and run receipt together."""
+    instance_key = _runtime_instance_key(report)
+    runs = metadata.get("runtime_runs")
+    required_instances = metadata.get("runtime_required_instances")
+    if not isinstance(runs, list) or not isinstance(required_instances, list):
+        return False
+    matching = [item for item in runs if isinstance(item, dict) and item.get("instance_id") == instance_key]
+    exact_items = observations.get(instance_key)
+    if len(matching) != 1:
+        return False
+    run = matching[0]
+    return bool(
+        report.instance_id
+        and instance_count == 1
+        and required_instances.count(instance_key) == 1
+        and run.get("required") is True
+        and run.get("artifact_sha256") == report.artifact_hash
+        and run.get("version") == report.version
+        and run.get("extension_id") == report.artifact_identity.get("observed_extension_id")
+        and isinstance(exact_items, list)
+        and exact_items
+        and all(isinstance(item, dict) for item in exact_items)
+        and type(run.get("observation_count")) is int
+        and run["observation_count"] == len(exact_items)
+    )
 
 
 def _runtime_bundle_key(bundle: dict[str, Any], report: ExtensionReport) -> str:
@@ -3984,7 +4017,12 @@ def _apply_registry_findings(extensions: list[ExtensionReport], raw_findings: li
         ) = _classify_findings(extension.findings)
 
 
-def _apply_sandbox_observations(extensions: list[ExtensionReport], observations: dict[str, list[dict[str, Any]]]) -> None:
+def _apply_sandbox_observations(
+    extensions: list[ExtensionReport],
+    observations: dict[str, list[dict[str, Any]]],
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> None:
     if not observations:
         return
     by_id = {extension.extension_id: extension for extension in extensions}
@@ -3998,7 +4036,8 @@ def _apply_sandbox_observations(extensions: list[ExtensionReport], observations:
         if extension is None:
             continue
         if extension.artifact_identity.get("requested_registry") is not None and (
-            observation_key != _runtime_instance_key(extension) or instance_counts.get(observation_key) != 1
+            observation_key != _runtime_instance_key(extension)
+            or not _exact_fresh_runtime_attribution(extension, observations, metadata or {}, instance_counts.get(observation_key, 0))
         ):
             continue
         for item in _aggregate_sandbox_observations(items):
@@ -4547,27 +4586,10 @@ def _apply_sandbox_provider(extensions: list[ExtensionReport], bundle: dict[str,
             1 for item in items
             if isinstance(item, dict) and str(item.get("kind") or "") in {"runtime_timeout", "sandbox_error"}
         ) if isinstance(items, list) else 0
-        if fresh_exact and required:
-            # Required exact evidence is a single run and a single instance
-            # observation list. A count mismatch or legacy label cannot be
-            # treated as a completed behavioral report.
-            exact_items = observations.get(instance_key)
-            if (
-                not extension.instance_id
-                or instance_counts.get(instance_key) != 1
-                or instance_key not in required_instances
-                or runtime_run is None
-                or runtime_run.get("required") is not True
-                or runtime_run.get("artifact_sha256") != extension.artifact_hash
-                or runtime_run.get("version") != extension.version
-                or runtime_run.get("extension_id") != extension.artifact_identity.get("observed_extension_id")
-                or not isinstance(exact_items, list)
-                or not exact_items
-                or not all(isinstance(item, dict) for item in exact_items)
-                or type(runtime_run.get("observation_count")) is not int
-                or runtime_run["observation_count"] != len(exact_items)
-            ):
-                error_count = max(error_count, 1)
+        if fresh_exact and required and not _exact_fresh_runtime_attribution(
+            extension, observations, metadata, instance_counts.get(instance_key, 0)
+        ):
+            error_count = max(error_count, 1)
         run_status = str(runtime_run.get("status") or "") if runtime_run else "missing"
         run_trace = bool(runtime_run and runtime_run.get("external_syscall_trace") is True)
         tolerated_entrypoint_error = False
