@@ -83,13 +83,33 @@ with patch.dict(os.environ,ENV,clear=True), patch('ide_scanner.scanner.download_
         assert provider.get('required') is True and provider.get('status')=='completed'
         assert provider.get('executed') is True and provider.get('external_syscall_trace') is True
         assert provider.get('runtime_run_status')=='completed'
+        runs=runtime.get('runtime_runs')
+        assert isinstance(runs,list) and len(runs)==1
+        run=runs[0]
+        assert run['instance_id'] in runtime['runtime_required_instances']
+        assert run['extension_id']==d['artifact_identity']['observed_extension_id']
+        assert run['version']==d['artifact_identity']['version']
+        assert run['artifact_sha256']==d['artifact_identity']['sha256']
+        assert run['status']=='completed' and run['external_syscall_trace'] is True
+        assert run['observation_count']>0
+        assert provider['observation_count']==run['observation_count']==runtime['observation_count']
+        kinds=runtime['observed_kinds'][run['extension_id']]
+        assert 'entrypoint_executed' in kinds
+        capability_map={'process_exec':'process_execution','network_attempt':'network','unexpected_network':'network'}
+        expected_observed=sorted({capability_map[k] for k in kinds if k in capability_map})
+        behavioral=d['capability_assessment']['behavioral_verification']
+        assert behavioral['status']=='complete'
+        assert behavioral['observation_count']==provider['observation_count']
+        assert behavioral['observed_capabilities']==expected_observed
+        assert set(behavioral['undeclared_capabilities']).issubset(expected_observed)
+        assert behavioral['matches_declaration']==(not behavioral['undeclared_capabilities'])
         assert d['analysis_coverage']['executable_file_coverage_percent']==100
         assert providers['semgrep']['status']=='completed' and providers['yara']['status']=='completed'
         # Do not manufacture registry or dependency intelligence for the fictional listing.
         assert providers['dependency_intelligence']['status']=='unavailable'
         assert d['analysis_status']=='incomplete'
         (ROOT/'runtime-summary.json').write_text(json.dumps({
-            'diagnostic_only':True, 'scanner_build':BUILD, 'runtime':runtime, 'provider':provider,
+            'diagnostic_only':True, 'scanner_build':BUILD, 'runtime':runtime, 'provider':provider, 'behavioral_verification':behavioral,
             'dependency_intelligence':providers['dependency_intelligence']['status'],
             'analysis_status':d['analysis_status'], 'artifact_sha256':d['artifact_identity']['sha256']},indent=2))
     callback_receipt.write_callback_receipt(path,CLAIM,BUILD)

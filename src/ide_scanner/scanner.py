@@ -467,7 +467,7 @@ def _scan_request(
     sandbox_bundle = _load_sandbox_observation_bundle(request.sandbox_observations_file)
     if request.dynamic_runtime:
         sandbox_bundle = _merge_dynamic_runtime_bundle(sandbox_bundle, runtime_bundle)
-    _apply_sandbox_observations(extensions, sandbox_bundle["extensions"])
+    _apply_sandbox_observations(extensions, sandbox_bundle["extensions"], metadata=sandbox_bundle.get("metadata"))
     _apply_sandbox_provider(extensions, sandbox_bundle)
     registry = replayed_registry or _capture_registry_snapshot(
         enrich_registry(extensions, online=request.online, **({"exact_registry": request.marketplace_exact_registry} if request.marketplace_exact_registry is not None else {})),
@@ -1242,6 +1242,11 @@ def _runtime_instance_key(report: ExtensionReport) -> str:
     return str(report.instance_id or f"{report.extension_id}@{report.version}")
 
 
+def _is_exact_fresh_runtime_report(report: ExtensionReport) -> bool:
+    identity = report.artifact_identity
+    return isinstance(identity, dict) and identity.get("requested_registry") in ("vs-marketplace", "openvsx")
+
+
 def _runtime_observations_for_report(
     observations: dict[str, list[dict[str, Any]]],
     report: ExtensionReport,
@@ -1251,8 +1256,45 @@ def _runtime_observations_for_report(
     if instance_key in observations:
         value = observations[instance_key]
         return value if isinstance(value, list) else []
+    # Exact fresh reports are normalized after execution. A missing instance
+    # key must never fall back to another case-colliding extension label.
+    if _is_exact_fresh_runtime_report(report):
+        return []
     value = observations.get(report.extension_id, [])
     return value if isinstance(value, list) else []
+
+
+def _exact_fresh_runtime_attribution(
+    report: ExtensionReport,
+    observations: dict[str, list[dict[str, Any]]],
+    metadata: dict[str, Any],
+    instance_count: int,
+) -> bool:
+    """Validate the exact per-artifact observation and run receipt together."""
+    instance_key = _runtime_instance_key(report)
+    runs = metadata.get("runtime_runs")
+    required_instances = metadata.get("runtime_required_instances")
+    if not isinstance(runs, list) or not isinstance(required_instances, list):
+        return False
+    matching = [item for item in runs if isinstance(item, dict) and item.get("instance_id") == instance_key]
+    exact_items = observations.get(instance_key)
+    if len(matching) != 1:
+        return False
+    run = matching[0]
+    return bool(
+        report.instance_id
+        and instance_count == 1
+        and required_instances.count(instance_key) == 1
+        and run.get("required") is True
+        and run.get("artifact_sha256") == report.artifact_hash
+        and run.get("version") == report.version
+        and run.get("extension_id") == report.artifact_identity.get("observed_extension_id")
+        and isinstance(exact_items, list)
+        and exact_items
+        and all(isinstance(item, dict) for item in exact_items)
+        and type(run.get("observation_count")) is int
+        and run["observation_count"] == len(exact_items)
+    )
 
 
 def _runtime_bundle_key(bundle: dict[str, Any], report: ExtensionReport) -> str:
@@ -1484,7 +1526,9 @@ def scan_marketplace_extension(
         if dynamic_runtime and runtime_bundle is not None:
             runtime_required = _runtime_required_for_report(report)
             instance_key = _runtime_instance_key(report)
-            bundle_key = _runtime_bundle_key(runtime_bundle, report)
+            # The manifest display ID is normalized later. Keep exact fresh
+            # observations bound to the stable artifact instance throughout.
+            bundle_key = instance_key if exact_registry is not None else _runtime_bundle_key(runtime_bundle, report)
             run_record: dict[str, Any] = {
                 "instance_id": instance_key,
                 "extension_id": report.extension_id,
@@ -3978,14 +4022,28 @@ def _apply_registry_findings(extensions: list[ExtensionReport], raw_findings: li
         ) = _classify_findings(extension.findings)
 
 
-def _apply_sandbox_observations(extensions: list[ExtensionReport], observations: dict[str, list[dict[str, Any]]]) -> None:
+def _apply_sandbox_observations(
+    extensions: list[ExtensionReport],
+    observations: dict[str, list[dict[str, Any]]],
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> None:
     if not observations:
         return
     by_id = {extension.extension_id: extension for extension in extensions}
     by_instance = {_runtime_instance_key(extension): extension for extension in extensions}
+    instance_counts: dict[str, int] = {}
+    for extension in extensions:
+        key = _runtime_instance_key(extension)
+        instance_counts[key] = instance_counts.get(key, 0) + 1
     for observation_key, items in observations.items():
         extension = by_instance.get(observation_key) or by_id.get(observation_key)
         if extension is None:
+            continue
+        if _is_exact_fresh_runtime_report(extension) and (
+            observation_key != _runtime_instance_key(extension)
+            or not _exact_fresh_runtime_attribution(extension, observations, metadata or {}, instance_counts.get(observation_key, 0))
+        ):
             continue
         for item in _aggregate_sandbox_observations(items):
             if not isinstance(item, dict):
@@ -4499,24 +4557,30 @@ def _apply_sandbox_provider(extensions: list[ExtensionReport], bundle: dict[str,
     status = str(metadata.get("status") or "not-requested")
     required_ids = {str(item).lower() for item in metadata.get("runtime_required_ids", []) if str(item)}
     required_instances = {str(item) for item in metadata.get("runtime_required_instances", []) if str(item)}
+    instance_counts: dict[str, int] = {}
+    for extension in extensions:
+        key = _runtime_instance_key(extension)
+        instance_counts[key] = instance_counts.get(key, 0) + 1
     for extension in extensions:
         instance_key = _runtime_instance_key(extension)
         items = _runtime_observations_for_report(observations, extension)
+        fresh_exact = _is_exact_fresh_runtime_report(extension)
         required = (
+            _runtime_required_for_report(extension) if fresh_exact else
             instance_key in required_instances
             or (not required_instances and extension.extension_id.lower() in required_ids)
         )
         provider_status = status
         execution = str(metadata.get("execution") or "not-run")
         executed = bool(metadata.get("executed"))
-        runtime_run = next(
-            (
-                item for item in runtime_runs
-                if str(item.get("instance_id") or "") == instance_key
-            ),
-            None,
-        )
-        if runtime_run is None and not required_instances:
+        matching_instance_runs = [
+            item for item in runtime_runs
+            if str(item.get("instance_id") or "") == instance_key
+        ]
+        runtime_run = matching_instance_runs[0] if matching_instance_runs else None
+        if fresh_exact and len(matching_instance_runs) != 1:
+            runtime_run = None
+        if runtime_run is None and not fresh_exact and not required_instances:
             matching_runs = [
                 item for item in runtime_runs
                 if str(item.get("extension_id") or "").lower() == extension.extension_id.lower()
@@ -4527,6 +4591,17 @@ def _apply_sandbox_provider(extensions: list[ExtensionReport], bundle: dict[str,
             1 for item in items
             if isinstance(item, dict) and str(item.get("kind") or "") in {"runtime_timeout", "sandbox_error"}
         ) if isinstance(items, list) else 0
+        attribution_invalid = fresh_exact and required and not _exact_fresh_runtime_attribution(
+            extension, observations, metadata, instance_counts.get(instance_key, 0)
+        )
+        if attribution_invalid:
+            # Keep the raw runtime bundle for diagnostics, but never report
+            # another or unbound run's observations as this exact artifact's.
+            items = []
+            runtime_run = None
+            execution = "not-run"
+            executed = False
+            error_count = 1
         run_status = str(runtime_run.get("status") or "") if runtime_run else "missing"
         run_trace = bool(runtime_run and runtime_run.get("external_syscall_trace") is True)
         tolerated_entrypoint_error = False
@@ -4577,7 +4652,7 @@ def _apply_sandbox_provider(extensions: list[ExtensionReport], bundle: dict[str,
         provider = {
             "provider": "dynamic_sandbox",
             "status": provider_status,
-            "mode": str(metadata.get("mode") or "static-only"),
+            "mode": "unverified" if attribution_invalid else str(metadata.get("mode") or "static-only"),
             "execution": execution,
             "executed": executed,
             "observation_count": len(items) if isinstance(items, list) else 0,
@@ -4601,7 +4676,7 @@ def _apply_sandbox_provider(extensions: list[ExtensionReport], bundle: dict[str,
                 and error_count == 0
             ),
             "external_syscall_trace_available": bool(
-                metadata.get("external_syscall_trace_available") is True
+                not attribution_invalid and metadata.get("external_syscall_trace_available") is True
             ),
             "runtime_run_status": str(runtime_run.get("status") or "missing") if runtime_run else "missing",
         }
