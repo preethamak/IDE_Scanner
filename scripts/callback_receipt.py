@@ -15,7 +15,7 @@ except ModuleNotFoundError:  # direct script execution
     from scan_generation import valid_generation_id, unique_json_object, parse_attempt, provider_request_from_claim, parse_provider_request, provider_bundle_matches  # type: ignore[no-redef]
 
 RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v1"
-GENERATION_RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v4"
+GENERATION_RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v5"
 OLD_GENERATION_RECEIPT_FORMAT = "abscissa-scanner-callback-receipt-v2"
 KNOWN_SCAN_PURPOSES = frozenset({"public_intelligence", "benchmark", "user_request", "guest_trial", "team_badge"})
 JOB_RE = re.compile(r"^(?:candidate-)?[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
@@ -89,7 +89,7 @@ def write_callback_receipt(bundle_path: Path, job: dict[str, object], scanner_bu
         bundle = json.loads(raw, object_pairs_hook=unique_json_object)
         if not provider_bundle_matches(bundle, provider_request):
             raise ValueError("Fresh bundle differs from provider-qualified claim")
-        value = {"job_id": job_id, "target_platform": platform or None, "scan_generation": generation,
+        value = {"job_id": job_id, "scan_generation": generation,
                  "scan_attempt": attempt, "provider_request": provider_request, "bundle": bundle}
         wire = callback_scan.encoded_payload(value)
         payload.update(scan_generation=generation, scan_attempt=attempt, provider_request=provider_request, callback_sha256=hashlib.sha256(wire).hexdigest())
@@ -223,7 +223,7 @@ def reject_fresh_receipt_in_legacy(bundle_path: Path) -> None:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    if isinstance(payload, dict) and ("scan_generation" in payload or payload.get("format") in (GENERATION_RECEIPT_FORMAT, OLD_GENERATION_RECEIPT_FORMAT, "abscissa-scanner-callback-receipt-v3") or "scan_attempt" in payload or "provider_request" in payload):
+    if isinstance(payload, dict) and ("scan_generation" in payload or payload.get("format") in (GENERATION_RECEIPT_FORMAT, OLD_GENERATION_RECEIPT_FORMAT, "abscissa-scanner-callback-receipt-v3", "abscissa-scanner-callback-receipt-v4") or "scan_attempt" in payload or "provider_request" in payload):
         raise ValueError("A generation-bound callback receipt cannot be replayed in legacy mode")
 
 
@@ -252,7 +252,7 @@ def read_fresh_wire(bundle_path: Path, job_id: str, generation: str, bundle_cont
     bundle = json.loads(bundle_content, object_pairs_hook=unique_json_object)
     if not provider_bundle_matches(bundle, receipt["provider_request"]):
         raise ValueError("Provider request differs from captured bundle")
-    expected = {"job_id": job_id, "target_platform": receipt["target_platform"] or None,
+    expected = {"job_id": job_id,
                 "scan_generation": generation, "scan_attempt": receipt["scan_attempt"],
                 "provider_request": receipt["provider_request"], "bundle": bundle}
     if from_wire != expected:
