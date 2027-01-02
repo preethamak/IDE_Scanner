@@ -7,12 +7,14 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from ide_scanner.scanner import (
     _apply_sandbox_observations,
     _apply_sandbox_provider,
     _merge_dynamic_runtime_bundle,
+    _runtime_observations_for_report,
+    _is_exact_fresh_runtime_report,
     scan_marketplace_extension,
 )
 
@@ -114,3 +116,13 @@ class FreshRuntimeAttributionTests(unittest.TestCase):
         _apply_sandbox_provider(duplicated, bundle)
         self.assertEqual([r.analysis_coverage["providers"]["dynamic_sandbox"]["status"] for r in duplicated],
                          ["failed", "failed", "completed"])
+
+    def test_legacy_non_dictionary_identity_does_not_enter_exact_mode(self):
+        report = MagicMock()
+        report.extension_id = "publisher.extension"
+        report.instance_id = "legacy-instance"
+        observations = [{"kind": "entrypoint_executed"}]
+        self.assertFalse(_is_exact_fresh_runtime_report(report))
+        self.assertEqual(_runtime_observations_for_report({"publisher.extension": observations}, report), observations)
+        report.artifact_identity = {"requested_registry": "unknown"}
+        self.assertFalse(_is_exact_fresh_runtime_report(report))
