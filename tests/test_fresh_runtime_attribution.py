@@ -101,7 +101,15 @@ class FreshRuntimeAttributionTests(unittest.TestCase):
                        wrong_count, missing_required_instance, empty_observations):
             with self.subTest(mutate=mutate.__name__):
                 candidate, rows = copy.deepcopy(bundle), copy.deepcopy(reports)
+                # Distinct capabilities visibly exist in the raw diagnostic data,
+                # but a wrong or missing exact receipt must never attribute them.
+                candidate["extensions"][key].extend([
+                    {"kind": "process_exec", "command": "fixture-only"},
+                    {"kind": "network_attempt", "host": "fixture.invalid"},
+                ])
+                candidate["metadata"]["runtime_runs"][0]["observation_count"] = len(candidate["extensions"][key])
                 mutate(candidate)
+                raw_before = copy.deepcopy(candidate)
                 first_findings = len(rows[0].findings)
                 _apply_sandbox_observations(rows, candidate["extensions"], metadata=candidate["metadata"])
                 self.assertEqual(len(rows[0].findings), first_findings)
@@ -109,13 +117,32 @@ class FreshRuntimeAttributionTests(unittest.TestCase):
                 first = rows[0].analysis_coverage["providers"]["dynamic_sandbox"]
                 second = rows[1].analysis_coverage["providers"]["dynamic_sandbox"]
                 self.assertEqual(first["status"], "failed")
+                self.assertTrue(first["required"])
                 self.assertFalse(first["external_syscall_trace"])
+                self.assertFalse(first["external_syscall_trace_available"])
+                self.assertFalse(first["executed"])
+                self.assertEqual(first["execution"], "not-run")
+                self.assertEqual(first["mode"], "unverified")
+                self.assertEqual(first["runtime_run_status"], "missing")
+                self.assertEqual(first["observation_count"], 0)
                 self.assertGreater(first["error_count"], 0)
+                behavioral = rows[0].capability_assessment["behavioral_verification"]
+                self.assertEqual(behavioral["status"], "failed")
+                self.assertFalse(behavioral["matches_declaration"])
+                self.assertEqual(behavioral["observed_capabilities"], [])
+                self.assertEqual(behavioral["undeclared_capabilities"], [])
+                self.assertEqual(behavioral["observation_count"], 0)
+                self.assertEqual(candidate, raw_before)
                 self.assertEqual(second["status"], "completed")
         duplicated = [reports[0], copy.deepcopy(reports[0]), reports[1]]
         _apply_sandbox_provider(duplicated, bundle)
         self.assertEqual([r.analysis_coverage["providers"]["dynamic_sandbox"]["status"] for r in duplicated],
                          ["failed", "failed", "completed"])
+        for report in duplicated[:2]:
+            provider = report.analysis_coverage["providers"]["dynamic_sandbox"]
+            self.assertEqual(provider["observation_count"], 0)
+            self.assertFalse(provider["executed"])
+            self.assertEqual(provider["runtime_run_status"], "missing")
 
     def test_legacy_non_dictionary_identity_does_not_enter_exact_mode(self):
         report = MagicMock()
