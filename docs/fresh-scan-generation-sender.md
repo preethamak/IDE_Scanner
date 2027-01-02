@@ -134,3 +134,22 @@ unchanged.
 Fresh success wire shape is exactly `job_id`, `scan_generation`, `scan_attempt`, `provider_request`, `bundle`; failure is exactly `job_id`, `scan_generation`, `scan_attempt`, `error`. The redundant top-level target platform is legacy-only. Receipt v5 binds and replays those original compressed bytes; v4 and earlier fresh receipts are not regenerated or migrated. The local receipt still records target platform as replay context.
 
 Exact acquisition uses explicit logical `universal` without sending a native targetPlatform selector, and retains empty download-route metadata in `observed_transport_target_platform`. This is not observation of the archive platform. The report has canonical lowercase extension ID and exact logical registry/platform, with manifest-reported identity retained separately. `original_registry_artifact` remains false; neither request, transport route, checksum nor scanner signature establishes independent provider provenance. Map keys and duplicate outer fields must match. No activation, dispatch, workflow or release changes.
+
+### Exact scanner → web adapter fixture (parked)
+
+The production worker uses `--format bundle.json` rather than the raw scanner report. The legacy builder keys details by archive member path, e.g. `extensions/fixture.sample@1.2.3.json`; this conflicts with the fresh single canonical identity fence. Only `--exact-registry ... --format bundle.json` uses the new fresh callback builder mode, which emits one canonical extension key and matches leaderboard and summary references. All legacy report JSON and ZIP member paths are unchanged. This does not assert provider provenance.
+
+On a clean scanner checkout containing this successor, run the helper with an unused local output directory. It uses the actual scanner analysis and report builder, v5 receipt and actual HMAC callback transport with mocked provider download and mocked HTTP response. No network is required; fixtures include only a created synthetic VSIX and ephemeral test secrets. Then copy the verifier into the exact web staging checkout (`2b045abf2b06a66cc6416378c50f381b2bac858c`) and run the real Vitest adapter and compactor entry. The Python CLI imports unrelated MCP dependencies, so the standalone helper uses the actual analysis and bundle functions invoked by that CLI.
+
+```sh
+# From scanner repository root, with its dependencies installed:
+PYTHONPATH=src:. python -B tests/fixtures/fresh_callback_cross_boundary/generate.py /tmp/new-fresh-fixture
+# From web repository root, with dependencies installed:
+cp /path/to/scanner/tests/fixtures/fresh_callback_cross_boundary/verify.test.mjs scripts/cross-boundary-generated-fixture.test.mjs
+CROSS_BOUNDARY_FIXTURE=/tmp/new-fresh-fixture npx vitest run scripts/cross-boundary-generated-fixture.test.mjs
+# Remove the temporary copied verifier from this isolated checkout when done.
+```
+
+The verifier reads the exact generated gzip and HMAC, never reserializes the callback. It validates actual scan metadata, digest, logical universal identity and reference consistency; synthetic Marketplace capture and test-only receipt match structurally but yield no consumable evidence. Without independent authority the adapter rejects, and the canonical report quarantine rejects because offline analyzers are incomplete. The compactor still preserves canonical identity. These are local fixture results, not a successful live public scan.
+
+Observed local proof on patched scanner working tree over #91 and exact web staging above: 16,248 compressed bytes (100,268 decoded), SHA-256 `25d35d7cc17662ec5326e07a551d49da92482997da72d476de7355f064338677`, synthetic VSIX SHA-256 `ea661b5e216b8c32ee6265c776b3666794b594daeb243dce6fc426cb3c1d36a6`, compacted 99,282 bytes and two previews. The web canonical gate reported controlled runtime execution and external syscall tracing required; no report admitted. Timestamps, commit identity, archive timestamp, ephemeral key and report environment vary between executions, so verify freshly produced digest/HMAC rather than expecting these sample hashes.

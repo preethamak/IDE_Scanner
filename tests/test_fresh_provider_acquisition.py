@@ -6,6 +6,8 @@ import hashlib
 import hmac
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -132,3 +134,21 @@ class FreshProviderTests(unittest.TestCase):
             body = json.loads(gzip.decompress(sent.data))
             self.assertEqual(set(body),{"job_id","scan_generation","scan_attempt","error"})
             self.assertEqual(body["scan_attempt"], WORKER_ATTEMPT)
+
+    def test_real_report_bundle_to_signed_callback(self):
+        """The actual worker bundle format, not a manually assembled report."""
+        root = Path(__file__).resolve().parents[1]
+        script = root / "tests/fixtures/fresh_callback_cross_boundary/generate.py"
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "generated"
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(root / "src"), str(root))),
+                   "PYTHONDONTWRITEBYTECODE": "1"}
+            result = subprocess.run([sys.executable, str(script), str(output)], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            wire = (output / "wire.gz").read_bytes()
+            self.assertEqual((output / "signature.txt").read_text(),
+                             hmac.new((output / "fixture_hmac_key.txt").read_bytes(), wire, hashlib.sha256).hexdigest())
+            callback = json.loads(gzip.decompress(wire))
+            self.assertEqual(list(callback["bundle"]["extensions"]), ["fixture.sample"])
+            self.assertFalse(callback["bundle"]["extensions"]["fixture.sample"]["artifact_identity"]["original_registry_artifact"])

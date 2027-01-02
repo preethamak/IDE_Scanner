@@ -385,7 +385,10 @@ def main(argv: list[str] | None = None) -> int:
             return scan_exit_code
         if output_format == "bundle.json":
             from .report_bundle import generate_report_signing_keypair, build_report_bundle
-            _emit(build_report_bundle(report, profile=args.profile, source=source, include_raw_evidence=args.include_raw_evidence), args.output)
+            _emit(build_report_bundle(
+                report, profile=args.profile, source=source, include_raw_evidence=args.include_raw_evidence,
+                **({"fresh_callback": True} if args.exact_registry else {}),
+            ), args.output)
             return scan_exit_code
         if output_format == "cyclonedx.json":
             _emit(build_cyclonedx_bom(report, profile=args.profile, source=source), args.output)
