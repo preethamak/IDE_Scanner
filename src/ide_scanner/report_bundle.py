@@ -36,10 +36,21 @@ def build_report_bundle(
     profile: str = "smart",
     source: str = "unknown",
     include_raw_evidence: bool = False,
+    fresh_callback: bool = False,
 ) -> dict[str, Any]:
-    extensions = [_extension_from_dict(item) for item in report.get("extensions") or [] if isinstance(item, dict)]
+    raw_extensions = report.get("extensions") or []
+    if fresh_callback and (not isinstance(raw_extensions, list) or len(raw_extensions) != 1 or not isinstance(raw_extensions[0], dict)):
+        raise ValueError("Fresh callback bundle requires exactly one extension detail.")
+    extensions = [_extension_from_dict(item) for item in raw_extensions if isinstance(item, dict)]
     metadata = _metadata(report, extensions, profile=profile, source=source)
     summaries = [_to_summary(extension) for extension in extensions]
+    if fresh_callback:
+        # The web acquisition fence selects one canonical provider slot, not
+        # a report ZIP member path. Keep summary/leaderboard references aligned
+        # with that exact key. Never collapse several details into one map.
+        if len(summaries) != 1 or len(summaries[0].extension_id) > 200 or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*\.[a-z0-9][a-z0-9_.-]*", summaries[0].extension_id):
+            raise ValueError("Fresh callback bundle requires exactly one canonical extension identity.")
+        summaries[0].detail_ref = summaries[0].extension_id
     details = [
         _to_detail(
             extension,
