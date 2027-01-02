@@ -246,17 +246,19 @@ def provider_bundle_matches(bundle: object, request: object) -> bool:
     if not isinstance(bundle, dict):
         return False
     rows = bundle.get("extensions")
-    details = list(rows.values()) if isinstance(rows, dict) else rows
+    details = ([rows[target["extension_id"]]] if set(rows) == {target["extension_id"]} else []) if isinstance(rows, dict) else rows
     if not isinstance(details, list) or len(details) != 1 or not isinstance(details[0], dict):
         return False
     detail = details[0]
     identity = detail.get("artifact_identity")
-    return (isinstance(identity, dict)
-            and isinstance(detail.get("extension_id"), str)
-            and detail["extension_id"].lower() == target["extension_id"]
-            and detail.get("version") == target["version"]
-            and identity.get("registry") == target["registry"]
+    if not isinstance(identity, dict):
+        return False
+    digest = identity.get("sha256")
+    return (all(identity.get(key) == value for key, value in target.items())
+            and all(key not in detail or detail[key] == value for key, value in target.items())
+            and ("source" not in detail or detail["source"] == target["registry"])
+            and ("artifact_sha256" not in detail or detail["artifact_sha256"] == digest)
             and identity.get("requested_registry") == target["registry"]
             and identity.get("requested_target_platform") == target["target_platform"]
             and identity.get("original_registry_artifact") is False
-            and isinstance(identity.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", identity["sha256"]) is not None)
+            and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None)
