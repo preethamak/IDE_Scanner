@@ -10,6 +10,7 @@ import { ACQUISITION_DOMAIN } from "./independent-acquisition-rehearsal.mjs";
 import { deriveQuarantineProjection } from "./report-quarantine-rehearsal.mjs";
 import { compactCloudflareBundle } from "./report-compaction-v1.mjs";
 import { publicCanonicalError } from "../lib/publicCanonicalContract";
+import { publicRuntimeError } from "../lib/publicRuntimeContract";
 const sha = bytes=>createHash("sha256").update(bytes).digest("hex");
 const iso = minute=>new Date(Date.UTC(2027,0,1,12,minute)).toISOString();
 it("consumes actual scanner-signed wire unchanged but never authorizes synthetic provenance",()=>{
@@ -71,9 +72,25 @@ it("consumes actual scanner-signed wire unchanged but never authorizes synthetic
     previews:compacted.previews.map(p=>({path:p.path,bytes:Buffer.from(JSON.stringify(p.content))}))};
   const canonical=publicCanonicalError(true,bundle.metadata.schema_version,detail,bundle.metadata,attempt.scanner_build,provider_request.extension_id,provider_request.version);
   assert.equal(detail.analysis_status,"incomplete");
+  const runtimeGate=publicRuntimeError(bundle.metadata,detail.analysis_coverage,provider_request.extension_id);
+  if(process.env.CROSS_BOUNDARY_RUNTIME_DIAGNOSTIC==="1"){
+    const summary=JSON.parse(readFileSync(join(base,"runtime-summary.json"),"utf8"));
+    const preflight=JSON.parse(readFileSync(join(base,"runtime-preflight.json"),"utf8"));
+    assert.equal(preflight.status,"ready");
+    assert.equal(summary.diagnostic_only,true);
+    assert.equal(summary.scanner_build,attempt.scanner_build);
+    assert.equal(summary.artifact_sha256,sha(bytes));
+    assert.equal(summary.wire_sha256,sha(wire));
+    assert.equal(summary.wire_bytes,wire.length);
+    assert.deepEqual(summary.runtime,bundle.metadata.intelligence_snapshot.dynamic_sandbox);
+    assert.deepEqual(summary.provider,detail.analysis_coverage.providers.dynamic_sandbox);
+    assert.equal(summary.dependency_intelligence,"unavailable");
+    assert.equal(runtimeGate,null);
+    assert.equal(detail.analysis_coverage.executable_file_coverage_percent,100);
+  }
   assert.deepEqual(deriveQuarantineProjection({receipt,callbackBytes:wire,contentEncoding:"gzip",scanPurpose:"public_intelligence",readback}),
     {ok:false,reason:"canonical-report-rejected"});
-  console.log(JSON.stringify({wire_sha256:sha(wire),wire_bytes:wire.length,artifact_sha256:sha(bytes),canonical,compacted_bytes:readback.report.length,
+  console.log(JSON.stringify({wire_sha256:sha(wire),wire_bytes:wire.length,artifact_sha256:sha(bytes),canonical,runtimeGate,compacted_bytes:readback.report.length,
     previews:readback.previews.length,adapter:"provider-provenance-unverified",quarantine:"canonical-report-rejected"}));
 });
 
