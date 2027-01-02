@@ -46,14 +46,14 @@ class FreshProviderTests(unittest.TestCase):
             self.assertEqual(scan.call_args.kwargs["marketplace_scan_ids"], ["publisher.extension"])
 
     def test_exact_downloader_is_called_and_manifest_scanned_without_provenance_claim(self):
-        for registry, platform, slot in (("vs-marketplace", "linux-x64", "linux-x64"), ("openvsx", None, "universal")):
+        for registry, platform, slot in (("vs-marketplace", "linux-x64", "linux-x64"), ("vs-marketplace", "universal", "universal"), ("openvsx", None, "universal")):
             with self.subTest(registry=registry), tempfile.TemporaryDirectory() as temp:
                 artifact = Path(temp) / "extension.vsix"
                 with zipfile.ZipFile(artifact, "w") as archive:
-                    archive.writestr("extension/package.json", json.dumps({"name":"extension","publisher":"publisher","version":"1.0.0","engines":{"vscode":"*"}}))
+                    archive.writestr("extension/package.json", json.dumps({"name":"Extension","publisher":"Publisher","version":"1.0.0","engines":{"vscode":"*"}}))
                 def download(identifier, *, version, target_platform, registry_out, exact_registry):
-                    self.assertEqual((identifier, version, target_platform, exact_registry), ("publisher.extension", "1.0.0", platform, registry))
-                    registry_out.update(registry=registry, extension_id=identifier, version=version, target_platform=platform or "")
+                    self.assertEqual((identifier, version, target_platform, exact_registry), ("publisher.extension", "1.0.0", None if slot == "universal" else platform, registry))
+                    registry_out.update(registry=registry, extension_id=identifier, version=version, target_platform=target_platform or "")
                     return artifact
                 with patch("ide_scanner.scanner.download_marketplace_vsix", side_effect=download) as fetch:
                     report = scan_marketplace_extension("publisher.extension", version="1.0.0", target_platform=platform, exact_registry=registry)
@@ -63,7 +63,9 @@ class FreshProviderTests(unittest.TestCase):
                 self.assertEqual(report.artifact_identity["requested_registry"], registry)
                 self.assertEqual(report.artifact_identity["requested_target_platform"], slot)
                 self.assertIs(report.artifact_identity["original_registry_artifact"], False)
-                self.assertEqual(report.artifact_identity["target_platform"], platform or "")
+                self.assertEqual(report.artifact_identity["target_platform"], slot)
+                self.assertEqual(report.artifact_identity["extension_id"], "publisher.extension")
+                self.assertEqual(report.artifact_identity["observed_transport_target_platform"], "" if slot == "universal" else platform)
                 self.assertFalse(report.artifact_identity["signature"]["verified"])
 
     def test_openvsx_reputation_does_not_use_marketplace(self):
@@ -76,12 +78,12 @@ class FreshProviderTests(unittest.TestCase):
 
     def test_wrong_provider_bundle_rejected_before_network(self):
         request = {"extension_id": "publisher.extension", "version": "1.0.0", "registry": "openvsx", "target_platform": "universal"}
-        bundle = {"extensions":[{"extension_id":"publisher.extension","version":"1.0.0","artifact_identity":{"sha256":"a"*64,"registry":"vs-marketplace","requested_registry":"vs-marketplace","requested_target_platform":"universal","original_registry_artifact":False}}]}
+        bundle = {"extensions":[{"extension_id":"publisher.extension","version":"1.0.0","artifact_identity":{"extension_id":"publisher.extension","version":"1.0.0","target_platform":"universal","sha256":"a"*64,"registry":"vs-marketplace","requested_registry":"vs-marketplace","requested_target_platform":"universal","original_registry_artifact":False}}]}
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as network:
             path = Path(temp)/"report.json"; path.write_text(json.dumps(bundle))
             with self.assertRaises(ValueError):
                 callback_receipt.write_callback_receipt(path, claimed(scan_attempt=WORKER_ATTEMPT, registry="openvsx", target_platform="universal"), "a"*40)
-            payload = callback_scan.encoded_payload({"job_id":JOB,"scan_generation":GEN,"scan_attempt":WORKER_ATTEMPT,"target_platform":"universal","provider_request":request,"bundle":bundle})
+            payload = callback_scan.encoded_payload({"job_id":JOB,"scan_generation":GEN,"scan_attempt":WORKER_ATTEMPT,"provider_request":request,"bundle":bundle})
             with self.assertRaises(scan_generation.GenerationProtocolError):
                 callback_scan.submit_callback(payload)
             network.assert_not_called()
@@ -92,7 +94,7 @@ class FreshProviderTests(unittest.TestCase):
                 self.assertEqual(command[command.index("--exact-registry")+1], "openvsx")
                 self.assertNotIn("--target-platform", command)
                 output = Path(command[command.index("--output")+1])
-                output.write_text(json.dumps({"extensions":[{"extension_id":"publisher.extension","version":"1.0.0","artifact_identity":{"sha256":"a"*64,"registry":"openvsx","requested_registry":"openvsx","requested_target_platform":"universal","original_registry_artifact":False}}]}))
+                output.write_text(json.dumps({"extensions":[{"extension_id":"publisher.extension","version":"1.0.0","artifact_identity":{"extension_id":"publisher.extension","version":"1.0.0","target_platform":"universal","sha256":"a"*64,"registry":"openvsx","requested_registry":"openvsx","requested_target_platform":"universal","original_registry_artifact":False}}]}))
                 return type("Process", (), {"wait": lambda self, timeout: 0})()
             with patch.dict(os.environ, environment(IDE_SCANNER_WORKER_ARTIFACTS=temp, IDE_SCANNER_ARTIFACT_STORE=temp, SCAN_TARGET_PLATFORM="universal"), clear=True), patch.object(run_scan_worker, "require_runtime_preflight"), patch.object(run_scan_worker, "isolated_worker_command", side_effect=lambda command: command), patch.object(run_scan_worker.subprocess, "Popen", side_effect=child), patch("urllib.request.urlopen", side_effect=[Response(ENDPOINTS["claim"], claimed(scan_attempt=WORKER_ATTEMPT, registry="openvsx", target_platform="universal")), Response(ENDPOINTS["callback"], {"scan_id":SCAN})]) as request:
                 self.assertEqual(run_scan_worker.main(), 0)
@@ -100,6 +102,33 @@ class FreshProviderTests(unittest.TestCase):
                 self.assertEqual(sent.get_header("X-ide-scanner-signature"), hmac.new(b"fixture-signature-not-real", sent.data, hashlib.sha256).hexdigest())
                 body = json.loads(gzip.decompress(sent.data))
                 self.assertEqual(body["bundle"]["extensions"][0]["artifact_identity"]["requested_registry"], "openvsx")
-                self.assertEqual(body["target_platform"], "universal")
+                self.assertEqual(set(body), {"job_id", "scan_generation", "scan_attempt", "provider_request", "bundle"})
+                self.assertEqual(body["bundle"]["extensions"][0]["artifact_identity"]["target_platform"], "universal")
                 self.assertEqual(body["provider_request"], {"extension_id":"publisher.extension","version":"1.0.0","registry":"openvsx","target_platform":"universal"})
                 self.assertEqual(body["scan_attempt"], WORKER_ATTEMPT)
+
+    def test_sender_rejects_conflicting_canonical_identity_and_extra_wire_fields(self):
+        request = {"extension_id":"publisher.extension","version":"1.0.0","registry":"vs-marketplace","target_platform":"universal"}
+        identity = {**request,"sha256":"a"*64,"requested_registry":request["registry"],"requested_target_platform":"universal","original_registry_artifact":False}
+        detail = {"extension_id":"publisher.extension","version":"1.0.0","artifact_identity":identity}
+        bundle = {"extensions":[detail]}
+        wrapper = {"job_id":JOB,"scan_generation":GEN,"scan_attempt":WORKER_ATTEMPT,"provider_request":request,"bundle":bundle}
+        self.assertTrue(scan_generation.provider_bundle_matches(bundle, request))
+        for bad in ({**identity,"target_platform":""},{**identity,"target_platform":"win32-x64"},{**identity,"extension_id":"Publisher.Extension"},{**identity,"original_registry_artifact":True}):
+            self.assertFalse(scan_generation.provider_bundle_matches({"extensions":[{**detail,"artifact_identity":bad}]},request))
+        self.assertFalse(scan_generation.provider_bundle_matches({"extensions":{"wrong.extension":detail}},request))
+        self.assertTrue(scan_generation.provider_bundle_matches({"extensions":{"publisher.extension":detail}},request))
+        self.assertFalse(scan_generation.provider_bundle_matches({"extensions":[{**detail,"target_platform":"linux-x64"}]},request))
+        with patch.dict(os.environ, environment(), clear=True), patch("urllib.request.urlopen") as network:
+            for extra in ({"target_platform":"universal"},{"prepared_report_objects":{}},{"provenanceVerified":True}):
+                with self.assertRaises(scan_generation.GenerationProtocolError):
+                    callback_scan.submit_callback(callback_scan.encoded_payload({**wrapper,**extra}))
+            network.assert_not_called()
+
+    def test_fresh_failure_wire_has_only_job_attempt_generation_error(self):
+        with patch.dict(os.environ, environment(SCAN_ATTEMPT_JSON=json.dumps(WORKER_ATTEMPT),SCAN_ERROR="fixture failure"), clear=True), patch("urllib.request.urlopen",return_value=Response(ENDPOINTS["callback"],{"status":"failed"})) as network:
+            self.assertEqual(callback_scan.main([]),0)
+            sent = network.call_args.args[0]
+            body = json.loads(gzip.decompress(sent.data))
+            self.assertEqual(set(body),{"job_id","scan_generation","scan_attempt","error"})
+            self.assertEqual(body["scan_attempt"], WORKER_ATTEMPT)
