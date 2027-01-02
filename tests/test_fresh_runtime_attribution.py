@@ -65,13 +65,15 @@ class FreshRuntimeAttributionTests(unittest.TestCase):
         self.assertEqual(set(bundle["extensions"]), {report.instance_id for report in reports})
         for report, observations in zip(reports, expected):
             self.assertEqual(bundle["extensions"][report.instance_id], observations)
-        _apply_sandbox_observations(reports, bundle["extensions"])
+        _apply_sandbox_observations(reports, bundle["extensions"], metadata=bundle["metadata"])
         _apply_sandbox_provider(reports, bundle)
         for report, observations in zip(reports, expected):
             provider = report.analysis_coverage["providers"]["dynamic_sandbox"]
             self.assertEqual(provider["status"], "completed")
             self.assertEqual(provider["observation_count"], len(observations))
             self.assertEqual(report.capability_assessment["behavioral_verification"]["observation_count"], len(observations))
+        self.assertNotIn("runtime-filesystem-write", {f.rule_id for f in reports[0].findings})
+        self.assertIn("runtime-filesystem-write", {f.rule_id for f in reports[1].findings})
         self.assertNotEqual(reports[0].analysis_coverage["providers"]["dynamic_sandbox"]["observation_count"],
                             reports[1].analysis_coverage["providers"]["dynamic_sandbox"]["observation_count"])
 
@@ -98,6 +100,9 @@ class FreshRuntimeAttributionTests(unittest.TestCase):
             with self.subTest(mutate=mutate.__name__):
                 candidate, rows = copy.deepcopy(bundle), copy.deepcopy(reports)
                 mutate(candidate)
+                first_findings = len(rows[0].findings)
+                _apply_sandbox_observations(rows, candidate["extensions"], metadata=candidate["metadata"])
+                self.assertEqual(len(rows[0].findings), first_findings)
                 _apply_sandbox_provider(rows, candidate)
                 first = rows[0].analysis_coverage["providers"]["dynamic_sandbox"]
                 second = rows[1].analysis_coverage["providers"]["dynamic_sandbox"]
