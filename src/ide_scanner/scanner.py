@@ -4591,10 +4591,17 @@ def _apply_sandbox_provider(extensions: list[ExtensionReport], bundle: dict[str,
             1 for item in items
             if isinstance(item, dict) and str(item.get("kind") or "") in {"runtime_timeout", "sandbox_error"}
         ) if isinstance(items, list) else 0
-        if fresh_exact and required and not _exact_fresh_runtime_attribution(
+        attribution_invalid = fresh_exact and required and not _exact_fresh_runtime_attribution(
             extension, observations, metadata, instance_counts.get(instance_key, 0)
-        ):
-            error_count = max(error_count, 1)
+        )
+        if attribution_invalid:
+            # Keep the raw runtime bundle for diagnostics, but never report
+            # another or unbound run's observations as this exact artifact's.
+            items = []
+            runtime_run = None
+            execution = "not-run"
+            executed = False
+            error_count = 1
         run_status = str(runtime_run.get("status") or "") if runtime_run else "missing"
         run_trace = bool(runtime_run and runtime_run.get("external_syscall_trace") is True)
         tolerated_entrypoint_error = False
@@ -4645,7 +4652,7 @@ def _apply_sandbox_provider(extensions: list[ExtensionReport], bundle: dict[str,
         provider = {
             "provider": "dynamic_sandbox",
             "status": provider_status,
-            "mode": str(metadata.get("mode") or "static-only"),
+            "mode": "unverified" if attribution_invalid else str(metadata.get("mode") or "static-only"),
             "execution": execution,
             "executed": executed,
             "observation_count": len(items) if isinstance(items, list) else 0,
@@ -4669,7 +4676,7 @@ def _apply_sandbox_provider(extensions: list[ExtensionReport], bundle: dict[str,
                 and error_count == 0
             ),
             "external_syscall_trace_available": bool(
-                metadata.get("external_syscall_trace_available") is True
+                not attribution_invalid and metadata.get("external_syscall_trace_available") is True
             ),
             "runtime_run_status": str(runtime_run.get("status") or "missing") if runtime_run else "missing",
         }
