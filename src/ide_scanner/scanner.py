@@ -1242,6 +1242,11 @@ def _runtime_instance_key(report: ExtensionReport) -> str:
     return str(report.instance_id or f"{report.extension_id}@{report.version}")
 
 
+def _is_exact_fresh_runtime_report(report: ExtensionReport) -> bool:
+    identity = report.artifact_identity
+    return isinstance(identity, dict) and identity.get("requested_registry") in ("vs-marketplace", "openvsx")
+
+
 def _runtime_observations_for_report(
     observations: dict[str, list[dict[str, Any]]],
     report: ExtensionReport,
@@ -1253,7 +1258,7 @@ def _runtime_observations_for_report(
         return value if isinstance(value, list) else []
     # Exact fresh reports are normalized after execution. A missing instance
     # key must never fall back to another case-colliding extension label.
-    if report.artifact_identity.get("requested_registry") is not None:
+    if _is_exact_fresh_runtime_report(report):
         return []
     value = observations.get(report.extension_id, [])
     return value if isinstance(value, list) else []
@@ -4035,7 +4040,7 @@ def _apply_sandbox_observations(
         extension = by_instance.get(observation_key) or by_id.get(observation_key)
         if extension is None:
             continue
-        if extension.artifact_identity.get("requested_registry") is not None and (
+        if _is_exact_fresh_runtime_report(extension) and (
             observation_key != _runtime_instance_key(extension)
             or not _exact_fresh_runtime_attribution(extension, observations, metadata or {}, instance_counts.get(observation_key, 0))
         ):
@@ -4559,7 +4564,7 @@ def _apply_sandbox_provider(extensions: list[ExtensionReport], bundle: dict[str,
     for extension in extensions:
         instance_key = _runtime_instance_key(extension)
         items = _runtime_observations_for_report(observations, extension)
-        fresh_exact = extension.artifact_identity.get("requested_registry") is not None
+        fresh_exact = _is_exact_fresh_runtime_report(extension)
         required = (
             _runtime_required_for_report(extension) if fresh_exact else
             instance_key in required_instances
