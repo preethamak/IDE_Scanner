@@ -1444,6 +1444,11 @@ def scan_marketplace_extension(
     except MarketplaceDownloadError as exc:
         return _marketplace_error_extension(identifier, str(exc))
 
+    # Logical universal must not be sent as a native download selector.
+    # Preserve empty transport metadata separately; neither is platform-byte proof.
+    logical_platform = target_platform or "universal" if exact_registry is not None else target_platform
+    if exact_registry is not None and logical_platform == "universal":
+        target_platform = None
     registry_source: dict[str, str] = {}
     try:
         vsix_path = download_marketplace_vsix(
@@ -1562,7 +1567,8 @@ def scan_marketplace_extension(
             f"Registry returned {actual} while {expected} was requested; result rejected.",
         )
 
-    if exact_registry is not None and registry_source.get("registry") != exact_registry:
+    if exact_registry is not None and (registry_source.get("registry") != exact_registry
+            or registry_source.get("target_platform") != (target_platform or "")):
         return _marketplace_error_extension(resolved_id, "Selected registry did not supply the reported acquisition route.")
     report.source = registry_source.get("registry", "marketplace")
     report.install_path = f"{report.source}:{resolved_id}"
@@ -1575,8 +1581,13 @@ def scan_marketplace_extension(
     })
     if exact_registry is not None:
         # Requested logical slot is routing context, not platform-byte evidence.
+        report.artifact_identity["observed_extension_id"] = report.extension_id
+        report.extension_id = identifier
+        report.artifact_identity["extension_id"] = identifier
         report.artifact_identity["requested_registry"] = exact_registry
-        report.artifact_identity["requested_target_platform"] = "universal" if exact_registry == "openvsx" else target_platform or ""
+        report.artifact_identity["requested_target_platform"] = logical_platform
+        report.artifact_identity["observed_transport_target_platform"] = registry_source["target_platform"]
+        report.artifact_identity["target_platform"] = logical_platform
     report.artifact_inventory["artifact_origin"] = f"{report.source}_original" if exact_registry is None else "archive_artifact"
     _apply_marketplace_integrity(report, registry_source)
     if stored is not None:
